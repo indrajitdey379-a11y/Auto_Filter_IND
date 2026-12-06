@@ -293,7 +293,26 @@ header {
 .plyr__control:hover {
     background:rgba(0,230,160,.2)!important;
 }
+/* Vertical Volume Slider */
+.plyr__volume {
+    position: relative !important;
+    width: 34px !important;
+    min-width: 34px !important;
+}
 
+.plyr__volume input[type="range"] {
+    position: absolute !important;
+    left: 50% !important;
+    bottom: 42px !important;
+    width: 100px !important;
+    height: 4px !important;
+    transform: translateX(-50%) rotate(-90deg) !important;
+    transform-origin: center !important;
+    z-index: 50 !important;
+    opacity: 1 !important;
+    pointer-events: auto !important;
+}
+    
 .info-card {
     margin-top:22px;
     padding:25px;
