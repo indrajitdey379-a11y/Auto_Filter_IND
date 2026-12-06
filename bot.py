@@ -1,3 +1,4 @@
+
 import plugins.listener  # noqa: F401
 import logging
 import logging.config
@@ -11,6 +12,7 @@ from pathlib import Path
 from aiohttp import web
 from database.ia_filterdb import Media, Media2
 from database.users_chats_db import db
+from database.website_api import setup_website_api
 from info import MULTIPLE_DB, ON_HEROKU, LOG_STR, LOG_CHANNEL, PORT, TIMEZONE, TZ
 from utils import temp
 from Script import script
@@ -40,8 +42,10 @@ except ImportError:
 
 botStartTime = time.time()
 
+
 def get_plugins_names(plugins_dir="plugins"):
     plugins_path = Path(plugins_dir)
+
     if not plugins_path.exists():
         logger.warning("Plugins directory not found: %s", plugins_path)
         return []
@@ -52,14 +56,21 @@ def get_plugins_names(plugins_dir="plugins"):
         if file.name != "__init__.py"
     ]
 
+
 async def dreamxbotz_start():
     logger.info('\n\nInitializing DreamxBotz')
+
     dreamxbotz.loop = asyncio.get_running_loop()
+
     await dreamxbotz.start()
+
     bot_info = await dreamxbotz.get_me()
     dreamxbotz.username = bot_info.username
+
     await initialize_clients()
+
     plugins_names = get_plugins_names()
+
     if plugins_names:
         logger.info("Plugins Loaded: %d plugins found.", len(plugins_names))
     else:
@@ -67,50 +78,101 @@ async def dreamxbotz_start():
 
     if ON_HEROKU:
         asyncio.create_task(ping_server())
+
     b_users, b_chats = await db.get_banned()
     temp.BANNED_USERS = set(b_users)
     temp.BANNED_CHATS = set(b_chats)
+
     await Media.ensure_indexes()
+
     if MULTIPLE_DB:
         await Media2.ensure_indexes()
-        logger.info("Multiple Database Mode On. Now Files Will Be Save In Second DB If First DB Is Full")
+        logger.info(
+            "Multiple Database Mode On. "
+            "Now Files Will Be Saved In Second DB If First DB Is Full"
+        )
     else:
-        logger.info("Single DB Mode On ! Files Will Be Save In First Database")
-    
+        logger.info(
+            "Single DB Mode On! Files Will Be Saved In First Database"
+        )
+
     me = bot_info
+
     temp.ME = me.id
     temp.U_NAME = me.username
     temp.B_NAME = me.first_name
     temp.B_LINK = me.mention
+
     dreamxbotz.username = '@' + me.username
+
     asyncio.create_task(check_expired_premium(dreamxbotz))
-    
-    logger.info(f"{me.first_name} with Pyrogram v{__version__} (Layer {layer}) started on {me.username}.")
+
+    logger.info(
+        f"{me.first_name} with Pyrogram v{__version__} "
+        f"(Layer {layer}) started on {me.username}."
+    )
+
     logger.info(LOG_STR)
     logger.info(script.LOGO)
+
     today = date.today()
     now = datetime.now(TZ)
     current_time = now.strftime("%I:%M:%S %p")
-    await dreamxbotz.send_message(chat_id=LOG_CHANNEL, text=script.RESTART_TXT.format(temp.B_LINK, today, current_time, TIMEZONE))
-    app = web.AppRunner(await web_server())
+
+    await dreamxbotz.send_message(
+        chat_id=LOG_CHANNEL,
+        text=script.RESTART_TXT.format(
+            temp.B_LINK,
+            today,
+            current_time,
+            TIMEZONE
+        )
+    )
+
+    # Existing web server
+    web_app = await web_server()
+
+    # ChitroBari Website API
+    setup_website_api(web_app)
+
+    app = web.AppRunner(web_app)
+
     await app.setup()
+
     bind_address = "0.0.0.0"
-    await web.TCPSite(app, bind_address, PORT).start()
+
+    await web.TCPSite(
+        app,
+        bind_address,
+        PORT
+    ).start()
+
+    logger.info(
+        "Website API started successfully on port %s",
+        PORT
+    )
+
     asyncio.create_task(keep_alive())
 
     try:
         await idle()
+
     finally:
         await app.cleanup()
         await dreamxbotz.stop()
+
 
 if __name__ == '__main__':
     try:
         logger.info('Service started...')
         asyncio.run(dreamxbotz_start())
+
     except FloodWait as e:
-        logger.info(f"FloodWait! Sleeping for {e.value} seconds then restarting...")
+        logger.info(
+            f"FloodWait! Sleeping for {e.value} seconds then restarting..."
+        )
         time.sleep(e.value)
         asyncio.run(dreamxbotz_start())
+
     except KeyboardInterrupt:
         logger.info('Service stopped. Bye.')
