@@ -13,6 +13,10 @@ collection = db[COLLECTION_NAME]
 
 @web.middleware
 async def website_auth(request, handler):
+    # Normal streaming and download routes remain public
+    if not request.path.startswith("/api/website/"):
+        return await handler(request)
+
     if not API_KEY:
         return web.json_response(
             {"error": "Website API is not configured"},
@@ -28,7 +32,6 @@ async def website_auth(request, handler):
         )
 
     return await handler(request)
-
 
 async def catalog(request):
     try:
