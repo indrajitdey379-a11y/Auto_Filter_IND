@@ -192,7 +192,7 @@ DATABASE_NAME = environ.get('DATABASE_NAME', 'Cluster0')
 COLLECTION_NAME = environ.get('COLLECTION_NAME', 'IND_BOTZ')
 
 # Secondary MongoDB for multiple DB load balancing
-MULTIPLE_DB = is_enabled(os.environ.get('MULTIPLE_DB', "True"), False)
+MULTIPLE_DB = is_enabled(os.environ.get('MULTIPLE_DB', "False"), False)
 DATABASE_URI2 = environ.get('DATABASE_URI2', '')
 
 # Fallback to primary database if multiple DB mode is disabled
