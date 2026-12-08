@@ -46,6 +46,33 @@ async def watch_handler(request: web.Request):
         logger.critical(e.with_traceback(None))
         raise web.HTTPInternalServerError(text=str(e))
 
+@routes.get(r"/download/{path:\S+}", allow_head=True)
+async def download_page_handler(request: web.Request):
+    try:
+        path = request.match_info["path"]
+        id_match = re.search(r"(\d+)(?:\/\S+)?", path)
+
+        if not id_match:
+            raise web.HTTPNotFound(text="Not found")
+
+        id = int(id_match.group(1))
+        secure_hash = request.rel_url.query.get("hash")
+
+        return web.Response(
+            text=await render_page(
+                id, secure_hash, force_download=True
+            ),
+            content_type="text/html"
+        )
+
+    except InvalidHash as e:
+        raise web.HTTPForbidden(text=e.message)
+    except FIleNotFound as e:
+        raise web.HTTPNotFound(text=e.message)
+    except Exception as e:
+        logger.critical(e.with_traceback(None))
+        raise web.HTTPInternalServerError(text=str(e))
+        
 @routes.get(r"/{path:\S+}", allow_head=True)
 async def stream_handler(request: web.Request):
     try:
