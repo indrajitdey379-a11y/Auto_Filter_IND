@@ -12,7 +12,7 @@ import aiohttp
 
 logger = logging.getLogger(__name__)
 
-async def render_page(id, secure_hash, src=None):
+async def render_page(id, secure_hash, src=None, force_download=False):
     await dreamxbotz.get_messages(int(BIN_CHANNEL), int(id))
     file_data = await get_file_ids(dreamxbotz, int(BIN_CHANNEL), int(id))
     if file_data.unique_id[:6] != secure_hash:
