@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#111111">
+<title>ChitroBari Download | {{file_name}}</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#111;--surface:#1b1b1b;--surface2:#242424;--border:#353535;--text:#f4f4f4;--muted:#aaa;--green:#19c875;--green-dark:#087c48;--gold:#f2c45c}
+*{box-sizing:border-box;margin:0;padding:0}
+body{min-height:100vh;background:var(--bg);color:var(--text);font-family:Inter,Arial,sans-serif;line-height:1.55}
+a{text-decoration:none;color:inherit}
+.top-strip{height:4px;background:linear-gradient(90deg,var(--green-dark),var(--green),var(--gold))}
+.header{background:#080808;border-bottom:1px solid #292929}
+.header-inner{max-width:980px;margin:auto;padding:17px 18px;display:flex;align-items:center;justify-content:space-between;gap:15px}
+.brand{font-size:23px;font-weight:900;letter-spacing:1.1px}
+.brand-mark{color:var(--green)}
+.brand-name{color:#fff}
+.header-tag{font-size:11px;font-weight:800;letter-spacing:1.3px;color:#aaa}
+.container{width:min(94%,760px);margin:0 auto;padding:22px 0 45px}
+.breadcrumb{font-size:11px;color:#888;margin-bottom:17px}
+.breadcrumb b{color:var(--green);font-weight:700}
+.page-heading{font-size:clamp(22px,5vw,29px);font-weight:900;line-height:1.25;overflow-wrap:anywhere}
+.heading-line{height:3px;width:54px;background:var(--green);margin:12px 0 21px;border-radius:3px}
+.panel{background:var(--surface);border:1px solid var(--border);border-radius:6px;overflow:hidden}
+.panel-title{padding:12px 16px;background:var(--surface2);border-bottom:1px solid var(--border);font-size:12px;font-weight:900;letter-spacing:1px;text-transform:uppercase}
+.panel-title:before{content:"";display:inline-block;width:4px;height:14px;background:var(--green);margin-right:9px;vertical-align:-2px}
+.file-info{padding:20px 18px;display:flex;align-items:center;gap:17px}
+.file-symbol{width:76px;height:82px;flex:0 0 76px;border-radius:5px;background:#10251b;border:1px solid #23543b;display:flex;align-items:center;justify-content:center;color:var(--green);font-size:35px;font-weight:800}
+.file-name{font-size:16px;font-weight:800;overflow-wrap:anywhere;margin-bottom:11px}
+.pills{display:flex;flex-wrap:wrap;gap:7px}
+.pill{background:#292929;border:1px solid #3b3b3b;border-radius:3px;padding:5px 9px;font-size:10px;font-weight:800;color:#ddd}
+.pill.size{color:#8cf0b8;border-color:#286443;background:#10251b}
+.download-panel{margin-top:18px}
+.download-body{padding:18px}
+.download-description{color:#aaa;font-size:12px;margin-bottom:15px}
+.download-button{width:100%;min-height:54px;border:0;border-radius:4px;background:var(--green);color:#06180e;font-size:15px;font-weight:900;letter-spacing:.8px;cursor:pointer;box-shadow:0 3px 0 var(--green-dark);transition:filter .15s ease,transform .15s ease}
+.download-button:hover{filter:brightness(1.08)}
+.download-button:active{transform:translateY(2px);box-shadow:0 1px 0 var(--green-dark)}
+.download-sub{display:flex;justify-content:space-between;gap:10px;margin-top:12px;color:#888;font-size:10px}
+.notice{margin-top:18px;padding:14px 16px;background:#211f18;border:1px solid #4c4125;border-left:4px solid var(--gold);border-radius:4px}
+.notice-title{font-size:12px;color:var(--gold);font-weight:900;margin-bottom:4px}
+.notice p{font-size:11px;color:#c2bba8;line-height:1.65}
+.steps{margin-top:18px}
+.steps-content{padding:15px 18px;color:#bbb;font-size:12px}
+.steps-content ol{padding-left:18px}
+.steps-content li{padding:3px 0}
+.footer{text-align:center;padding:25px 10px 5px;color:#777;font-size:11px}
+.footer strong{color:var(--green)}
+@media(max-width:480px){
+ .header-inner{padding:15px}.brand{font-size:20px}.header-tag{font-size:9px}
+ .container{padding-top:17px}.file-info{padding:15px 13px;gap:12px}
+ .file-symbol{width:62px;height:68px;flex-basis:62px;font-size:29px}
+ .file-name{font-size:14px}.download-body{padding:14px}
+}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{transition:none!important}}
+</style>
+</head>
+<body>
+<div class="top-strip"></div>
+<header class="header">
+  <div class="header-inner">
+    <a class="brand" href="#"><span class="brand-mark">✦</span> <span class="brand-name">CHITROBARI</span></a>
+    <div class="header-tag">DOWNLOAD CENTER</div>
+  </div>
+</header>
+
+<main class="container">
+  <div class="breadcrumb">HOME &nbsp;›&nbsp; <b>DOWNLOAD</b></div>
+  <h1 class="page-heading">Download File</h1>
+  <div class="heading-line"></div>
+
+  <section class="panel">
+    <div class="panel-title">File Information</div>
+    <div class="file-info">
+      <div class="file-symbol" aria-hidden="true">↓</div>
+      <div>
+        <div class="file-name">{{file_name}}</div>
+        <div class="pills">
+          <span class="pill size">SIZE: {{file_size}}</span>
+          <span class="pill">DIRECT FILE</span>
+          <span class="pill">CHITROBARI</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel download-panel">
+    <div class="panel-title">Download Link</div>
+    <div class="download-body">
+      <p class="download-description">Your requested file is ready. Press the button below to start downloading.</p>
+      <button class="download-button" type="button" onclick="downloadFile()">⬇ &nbsp; DOWNLOAD NOW</button>
+      <div class="download-sub">
+        <span>SERVER: CHITROBARI</span>
+        <span>STATUS: READY</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel steps">
+    <div class="panel-title">How to Download</div>
+    <div class="steps-content">
+      <ol>
+        <li>Click on the Download Now button.</li>
+        <li>Wait for your browser to begin downloading.</li>
+        <li>If asked, select where you want to save the file.</li>
+      </ol>
+    </div>
+  </section>
+
+  <div class="notice">
+    <div class="notice-title">IMPORTANT NOTE</div>
+    <p>If the download does not start, check your internet connection and try again. Download speed depends on your network and device.</p>
+  </div>
+
+  <footer class="footer">✦ Made with care by <strong>ChitroBari</strong><br>© 2026 ChitroBari. All Rights Reserved.</footer>
+</main>
+
+<script>
+function downloadFile() {
+    const link = document.createElement("a");
+    link.href = "{{file_url}}";
+    link.download = {{ file_name | tojson }};
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+}
+</script>
+</body>
+</html>
