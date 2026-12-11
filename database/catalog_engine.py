@@ -920,6 +920,7 @@ async def rebuild_catalogue(force=False):
 # CATALOGUE SEARCH
 # ============================================================
 
+
 async def get_catalogue(
     query="",
     media_type=None,
@@ -928,18 +929,8 @@ async def get_catalogue(
 ):
     query = str(query or "").strip()[:150]
 
-    page = max(
-        1,
-        int(page or 1)
-    )
-
-    limit = max(
-        1,
-        min(
-            int(limit or DEFAULT_LIMIT),
-            MAX_LIMIT
-        )
-    )
+    page = max(1, int(page or 1))
+    limit = max(1, min(int(limit or DEFAULT_LIMIT), MAX_LIMIT))
 
     filters = {}
 
@@ -947,19 +938,15 @@ async def get_catalogue(
         filters["type"] = media_type
 
     if query:
-
         normalized_query = normalize_title(query)
 
         if normalized_query:
-
             filters["search_text"] = {
                 "$regex": re.escape(normalized_query),
                 "$options": "i"
             }
 
-    total = await CATALOG_COLLECTION.count_documents(
-        filters
-    )
+    total = await CATALOG_COLLECTION.count_documents(filters)
 
     total_pages = (
         (total + limit - 1) // limit
@@ -971,6 +958,7 @@ async def get_catalogue(
             filters,
             {
                 "_id": 1,
+                "sample_file_id": 1,
                 "title": 1,
                 "tmdb_query": 1,
                 "type": 1,
@@ -994,61 +982,42 @@ async def get_catalogue(
     items = []
 
     async for document in cursor:
+        source_id = document.get("sample_file_id")
+
+        if not source_id:
+            continue
 
         items.append({
-            "id": str(document["_id"]),
+            # Original MongoDB media ID.
+            # Details API and delivery API need this ID.
+            "id": str(source_id),
+
+            # Catalogue group ID is kept separately.
+            "catalogId": str(document["_id"]),
 
             "title": document.get("title", ""),
 
             "tmdbQuery": document.get(
                 "tmdb_query",
-                ""
+                document.get("title", "")
             ),
 
-            "type": document.get(
-                "type",
-                "movie"
-            ),
-
+            "type": document.get("type", "movie"),
             "year": document.get("year"),
 
             "quality": document.get("quality"),
-
-            "qualities": document.get(
-                "qualities",
-                []
-            ),
+            "qualities": document.get("qualities", []),
 
             "language": document.get("language"),
+            "languages": document.get("languages", []),
 
-            "languages": document.get(
-                "languages",
-                []
-            ),
+            "hasCover": bool(document.get("has_cover")),
 
-            "hasCover": bool(
-                document.get("has_cover")
-            ),
+            "totalSeasons": document.get("total_seasons", 0),
+            "totalEpisodes": document.get("total_episodes", 0),
 
-            "totalSeasons": document.get(
-                "total_seasons",
-                0
-            ),
-
-            "totalEpisodes": document.get(
-                "total_episodes",
-                0
-            ),
-
-            "fileCount": document.get(
-                "file_count",
-                0
-            ),
-
-            "fileSize": document.get(
-                "total_size",
-                0
-            )
+            "fileCount": document.get("file_count", 0),
+            "fileSize": document.get("total_size", 0)
         })
 
     movie_count = await CATALOG_COLLECTION.count_documents({
@@ -1061,7 +1030,6 @@ async def get_catalogue(
 
     return {
         "items": items,
-
         "query": query,
 
         "pagination": {
@@ -1069,12 +1037,8 @@ async def get_catalogue(
             "limit": limit,
             "total": total,
             "totalPages": total_pages,
-
             "hasNextPage": page < total_pages,
-
-            "hasPreviousPage": (
-                page > 1 and total > 0
-            )
+            "hasPreviousPage": page > 1 and total > 0
         },
 
         "summary": {
@@ -1083,7 +1047,6 @@ async def get_catalogue(
             "series": series_count
         }
     }
-
 
 # ============================================================
 # CATALOGUE STATUS
@@ -1106,10 +1069,9 @@ async def catalogue_status():
 # BACKGROUND STARTUP
 # ============================================================
 
+
 async def start_catalogue_engine():
-
     try:
-
         await CATALOG_COLLECTION.create_index(
             [
                 ("type", 1),
@@ -1120,24 +1082,22 @@ async def start_catalogue_engine():
         count = await CATALOG_COLLECTION.count_documents({})
 
         if count == 0:
-
             logger.info(
-                "Catalogue is empty. Starting first build."
+                "Catalogue is empty. Starting initial build."
+            )
+
+            asyncio.create_task(
+                rebuild_catalogue(force=True)
             )
 
         else:
-
             logger.info(
-                "Existing catalogue found: %s groups. Refreshing.",
+                "Existing catalogue found: %s groups. "
+                "Skipping unnecessary full rebuild on startup.",
                 count
             )
 
-        asyncio.create_task(
-            rebuild_catalogue(force=True)
-        )
-
     except Exception:
-
         logger.exception(
             "Catalogue startup initialization failed."
         )
