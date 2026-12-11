@@ -1,30 +1,22 @@
 
 """
 CHITROBARI CATALOG ENGINE
-Version: 2.0
+Version: 3.0
 
-SOURCE DATABASE:
-    Existing MongoDB database
+SOURCE COLLECTION: IND_BOTZ
+CATALOGUE COLLECTION: CHITROBARI_CATALOG
 
-SOURCE COLLECTION:
-    IND_BOTZ
-
-CATALOGUE COLLECTION:
-    CHITROBARI_CATALOG
-
-FEATURES:
-    - Video detection using file_type and mime_type
-    - Sanitized filename support
-    - URL and @username removal
-    - Movie grouping
-    - Series grouping
-    - Season and episode detection
-    - Quality extraction
-    - Language extraction
-    - TMDB-ready title generation
-    - Paginated search
-    - Background catalogue rebuild
-    - Original media documents remain unchanged
+Features:
+- Movie and series grouping
+- Video detection
+- Filename cleaning
+- Year extraction
+- Print/source extraction
+- Quality aggregation
+- Series episode aggregation
+- TMDB-ready titles
+- Paginated catalogue search
+- Original MongoDB documents remain unchanged
 """
 
 import asyncio
@@ -41,14 +33,10 @@ from info import COLLECTION_NAME
 
 logger = logging.getLogger(__name__)
 
-# ============================================================
-# DATABASE
-# ============================================================
-
 SOURCE_COLLECTION = db[str(COLLECTION_NAME)]
 CATALOG_COLLECTION = db["CHITROBARI_CATALOG"]
 
-CATALOG_VERSION = 2
+CATALOG_VERSION = 3
 
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 50
@@ -73,23 +61,13 @@ VIDEO_EXTENSIONS = (
     ".mpg", ".wmv", ".flv"
 )
 
-VIDEO_EXTENSION_NAMES = (
-    "mkv", "mp4", "avi", "mov",
-    "m4v", "webm", "ts", "mpeg",
-    "mpg", "wmv", "flv"
-)
-
 
 # ============================================================
-# PATTERNS
+# METADATA PATTERNS
 # ============================================================
 
 QUALITY_PATTERN = re.compile(
-    r"\b(?:"
-    r"4320p|2160p|1440p|1080p|720p|"
-    r"576p|480p|360p|"
-    r"4k|8k"
-    r")\b",
+    r"\b(?:4320p|2160p|1440p|1080p|720p|576p|480p|360p|4k|8k)\b",
     re.I
 )
 
@@ -110,11 +88,7 @@ SOURCE_PATTERN = re.compile(
 )
 
 CODEC_PATTERN = re.compile(
-    r"\b(?:"
-    r"X265|X264|"
-    r"H\.?265|H\.?264|"
-    r"HEVC|AVC|AV1"
-    r")\b",
+    r"\b(?:X265|X264|H\.?265|H\.?264|HEVC|AVC|AV1)\b",
     re.I
 )
 
@@ -124,25 +98,15 @@ LANGUAGE_PATTERN = re.compile(
     r"TAMIL|TELUGU|MALAYALAM|KANNADA|"
     r"MARATHI|GUJARATI|PUNJABI|"
     r"JAPANESE|KOREAN|CHINESE|"
-    r"MULTI[\s._-]*AUDIO|"
-    r"DUAL[\s._-]*AUDIO"
+    r"MULTI[\s._-]*AUDIO|DUAL[\s._-]*AUDIO"
     r")\b",
     re.I
 )
 
 EPISODE_PATTERNS = [
-    re.compile(
-        r"\bS\s*(\d{1,2})\s*E\s*(\d{1,3})\b",
-        re.I
-    ),
-    re.compile(
-        r"\b(\d{1,2})\s*x\s*(\d{1,3})\b",
-        re.I
-    ),
-    re.compile(
-        r"\bSeason\s*(\d{1,2})\s*Episode\s*(\d{1,3})\b",
-        re.I
-    )
+    re.compile(r"\bS\s*(\d{1,2})\s*E\s*(\d{1,3})\b", re.I),
+    re.compile(r"\b(\d{1,2})\s*x\s*(\d{1,3})\b", re.I),
+    re.compile(r"\bSeason\s*(\d{1,2})\s*Episode\s*(\d{1,3})\b", re.I),
 ]
 
 
@@ -151,25 +115,17 @@ EPISODE_PATTERNS = [
 # ============================================================
 
 def clean_filename(value):
-    """
-    Clean filename for display and parsing.
-
-    This function does not modify MongoDB source documents.
-    """
-
     value = str(value or "")
 
     if not value:
         return ""
 
-    # Remove invisible Unicode characters.
     value = re.sub(
         r"[\u200b-\u200f\ufeff]",
         "",
         value
     )
 
-    # Remove website URLs.
     value = re.sub(
         r"https?://\S+|www\.\S+",
         " ",
@@ -177,7 +133,6 @@ def clean_filename(value):
         flags=re.I
     )
 
-    # Remove Telegram links.
     value = re.sub(
         r"\b(?:t\.me|telegram\.me)/\S+",
         " ",
@@ -185,28 +140,15 @@ def clean_filename(value):
         flags=re.I
     )
 
-    # Remove @username tags.
     value = re.sub(
         r"(?<![A-Za-z0-9])@[A-Za-z0-9_]{2,}",
         " ",
         value
     )
 
-    # Remove square bracket tags.
-    value = re.sub(
-        r"\[[^\]]{1,150}\]",
-        " ",
-        value
-    )
+    value = re.sub(r"\[[^\]]{1,150}\]", " ", value)
+    value = re.sub(r"\{[^}]{1,150}\}", " ", value)
 
-    # Remove curly bracket tags.
-    value = re.sub(
-        r"\{[^}]{1,150}\}",
-        " ",
-        value
-    )
-
-    # Remove video extension.
     value = re.sub(
         r"\.(mkv|mp4|avi|mov|m4v|webm|ts|mpeg|mpg|wmv|flv)$",
         " ",
@@ -214,16 +156,10 @@ def clean_filename(value):
         flags=re.I
     )
 
-    # Database filenames may already have spaces
-    # instead of dots and underscores.
     value = value.replace("_", " ")
     value = value.replace(".", " ")
 
-    value = re.sub(
-        r"\s+",
-        " ",
-        value
-    )
+    value = re.sub(r"\s+", " ", value)
 
     return value.strip(" -_.()[]{}")
 
@@ -233,50 +169,37 @@ def clean_filename(value):
 # ============================================================
 
 def is_video_file(filename, file_type=None, mime_type=None):
-    """
-    Detect video using multiple sources.
+    filename = str(filename or "").strip().lower()
+    file_type = str(file_type or "").strip().lower()
+    mime_type = str(mime_type or "").strip().lower()
 
-    Priority:
-        1. Telegram file_type
-        2. MIME type
-        3. Original filename extension
-        4. Sanitized filename extension token
-
-    A normal document without video indicators is rejected.
-    """
-
-    filename = str(filename or "").strip()
-
-    file_type = str(
-        file_type or ""
-    ).lower().strip()
-
-    mime_type = str(
-        mime_type or ""
-    ).lower().strip()
-
-    # Telegram video media.
     if file_type == "video":
         return True
 
-    # Video MIME types.
     if mime_type.startswith("video/"):
         return True
 
-    # Original filename extension.
-    if filename.lower().endswith(VIDEO_EXTENSIONS):
-        return True
-
-    # save_file() may replace dots with spaces.
-    # Example: "Housefull 2 2012 1080p mkv"
-    if re.search(
-        r"\b(?:mkv|mp4|avi|mov|m4v|webm|ts|mpeg|mpg|wmv|flv)$",
-        filename,
-        re.I
+    if mime_type in (
+        "application/x-matroska",
+        "application/matroska",
+        "application/vnd.rn-realmedia",
+        "application/x-msvideo",
+        "video/mp2t",
     ):
         return True
 
-    return False
+    if filename.endswith(VIDEO_EXTENSIONS):
+        return True
+
+    # save_file() replaces dots with spaces.
+    # Example: Movie.mkv becomes Movie mkv.
+    extension_pattern = (
+        r"(?<![a-z0-9])"
+        r"(?:mkv|mp4|avi|mov|m4v|webm|ts|mpeg|mpg|wmv|flv)"
+        r"(?![a-z0-9])"
+    )
+
+    return bool(re.search(extension_pattern, filename, re.I))
 
 
 # ============================================================
@@ -308,11 +231,9 @@ def extract_episode(value):
     value = str(value or "")
 
     for pattern in EPISODE_PATTERNS:
-
         match = pattern.search(value)
 
         if match:
-
             return (
                 int(match.group(1)),
                 int(match.group(2)),
@@ -335,11 +256,7 @@ def normalize_title(value):
         value
     )
 
-    return re.sub(
-        r"\s+",
-        " ",
-        value
-    ).strip()
+    return re.sub(r"\s+", " ", value).strip()
 
 
 # ============================================================
@@ -347,22 +264,15 @@ def normalize_title(value):
 # ============================================================
 
 def make_tmdb_query(title, year=None):
-    """
-    Generate a clean title for TMDB search.
-    """
-
     title = clean_filename(title)
 
     title = re.sub(
         r"\b(?:"
-        r"1080p|720p|480p|2160p|1440p|"
-        r"576p|360p|4320p|4k|8k|"
-        r"web.?dl|web.?rip|blu.?ray|"
-        r"x265|x264|hevc|avc|av1|"
+        r"1080p|720p|480p|2160p|1440p|576p|360p|4320p|4k|8k|"
+        r"web.?dl|web.?rip|blu.?ray|x265|x264|hevc|avc|av1|"
         r"hdr|10bit|aac|ddp|dts|"
-        r"hindi|bengali|bangla|english|"
-        r"tamil|telugu|malayalam|kannada|"
-        r"multi.?audio|dual.?audio"
+        r"hindi|bengali|bangla|english|tamil|telugu|"
+        r"malayalam|kannada|multi.?audio|dual.?audio"
         r")\b",
         " ",
         title,
@@ -376,11 +286,7 @@ def make_tmdb_query(title, year=None):
         flags=re.I
     )
 
-    title = re.sub(
-        r"\s+",
-        " ",
-        title
-    ).strip()
+    title = re.sub(r"\s+", " ", title).strip()
 
     if year:
         return f"{title} ({year})"
@@ -389,28 +295,73 @@ def make_tmdb_query(title, year=None):
 
 
 # ============================================================
+# PRINT DISPLAY FORMAT
+# ============================================================
+
+def format_print(sources, qualities):
+    """
+    Convert source metadata into a readable print label.
+
+    Examples:
+        HD-RIP + HD quality -> HD Rip {HD}
+        WEB-DL + HD quality -> WEB-DL {HD}
+        WEB-RIP + SD quality -> WEB-RIP
+    """
+
+    if not sources:
+        return None
+
+    source = sorted(sources)[0].upper()
+
+    display_names = {
+        "HD-RIP": "HD Rip",
+        "HDRIP": "HD Rip",
+        "WEB-DL": "WEB-DL",
+        "WEB-RIP": "WEB-RIP",
+        "BLU-RAY": "Blu-ray",
+        "BD-RIP": "BD-Rip",
+        "HDTV": "HDTV",
+        "DVDRIP": "DVDRip",
+        "CAMRIP": "CAMRip",
+        "REMUX": "REMUX",
+    }
+
+    normalized_source = re.sub(
+        r"[\s._]+",
+        "-",
+        source
+    )
+
+    display = display_names.get(
+        normalized_source,
+        source.title()
+    )
+
+    is_hd = any(
+        int(re.sub(r"\D", "", quality) or 0) >= 720
+        for quality in qualities
+    )
+
+    if normalized_source in ("HD-RIP", "HDRIP"):
+        is_hd = True
+
+    if is_hd:
+        display += " {HD}"
+
+    return display
+
+
+# ============================================================
 # FILE PARSER
 # ============================================================
 
 def parse_media(filename, file_type=None, mime_type=None):
-    """
-    Parse one source media document.
-
-    Important:
-        Do not require the filename to end with .mkv or .mp4.
-        The save_file() function may have replaced dots.
-    """
-
     original = str(filename or "").strip()
 
     if not original:
         return None
 
-    if not is_video_file(
-        original,
-        file_type,
-        mime_type
-    ):
+    if not is_video_file(original, file_type, mime_type):
         return None
 
     cleaned = clean_filename(original)
@@ -418,7 +369,6 @@ def parse_media(filename, file_type=None, mime_type=None):
     if not cleaned:
         return None
 
-    # Remove extension tokens left after filename sanitization.
     cleaned = re.sub(
         r"\s+(mkv|mp4|avi|mov|m4v|webm|ts|mpeg|mpg|wmv|flv)$",
         "",
@@ -431,21 +381,16 @@ def parse_media(filename, file_type=None, mime_type=None):
 
     year = extract_year(cleaned)
 
-    season, episode, episode_index = extract_episode(
-        cleaned
-    )
+    season, episode, episode_index = extract_episode(cleaned)
 
     is_series = episode_index >= 0
 
     if is_series:
-
         title_part = cleaned[:episode_index]
         media_type = "series"
 
     else:
-
         media_type = "movie"
-
         metadata_positions = []
 
         for pattern in (
@@ -454,25 +399,19 @@ def parse_media(filename, file_type=None, mime_type=None):
             CODEC_PATTERN,
             LANGUAGE_PATTERN
         ):
-
             match = pattern.search(cleaned)
 
             if match:
-                metadata_positions.append(
-                    match.start()
-                )
+                metadata_positions.append(match.start())
 
         if year:
-
             year_match = re.search(
                 rf"(?<!\d){year}(?!\d)",
                 cleaned
             )
 
             if year_match:
-                metadata_positions.append(
-                    year_match.start()
-                )
+                metadata_positions.append(year_match.start())
 
         metadata_start = (
             min(metadata_positions)
@@ -482,25 +421,19 @@ def parse_media(filename, file_type=None, mime_type=None):
 
         title_part = cleaned[:metadata_start]
 
-    # Remove year from title.
     title_part = re.sub(
         r"(?<!\d)(19\d{2}|20\d{2})(?!\d)",
         " ",
         title_part
     )
 
-    # Remove punctuation.
     title = re.sub(
         r"[\s._\-()[\]]+",
         " ",
         title_part
     ).strip()
 
-    title = re.sub(
-        r"\s+",
-        " ",
-        title
-    ).strip()
+    title = re.sub(r"\s+", " ", title).strip()
 
     if not title:
         return None
@@ -536,15 +469,10 @@ def parse_media(filename, file_type=None, mime_type=None):
         if language_match else None
     )
 
-    tmdb_query = make_tmdb_query(
-        title,
-        year
-    )
-
     return {
         "title": title,
         "normalized_title": normalize_title(title),
-        "tmdb_query": tmdb_query,
+        "tmdb_query": make_tmdb_query(title, year),
 
         "type": media_type,
         "year": year,
@@ -570,11 +498,8 @@ def make_group_id(parsed):
         + parsed["normalized_title"]
     )
 
-    # Movies with different years remain separate.
     if parsed["type"] == "movie":
-        key += "|" + str(
-            parsed["year"] or "unknown"
-        )
+        key += "|" + str(parsed["year"] or "unknown")
 
     return hashlib.sha1(
         key.encode("utf-8")
@@ -586,12 +511,6 @@ def make_group_id(parsed):
 # ============================================================
 
 async def rebuild_catalogue(force=False):
-    """
-    Build grouped catalogue from IND_BOTZ.
-
-    Original source documents are never modified.
-    """
-
     global _LAST_BUILD
     global _BUILDING
     global _BUILD_ERROR
@@ -628,7 +547,6 @@ async def rebuild_catalogue(force=False):
         detected = 0
 
         try:
-
             cursor = SOURCE_COLLECTION.find(
                 {},
                 {
@@ -642,13 +560,9 @@ async def rebuild_catalogue(force=False):
             ).batch_size(BATCH_SIZE)
 
             async for document in cursor:
-
                 scanned += 1
 
-                filename = document.get(
-                    "file_name",
-                    ""
-                )
+                filename = document.get("file_name", "")
 
                 parsed = parse_media(
                     filename,
@@ -667,7 +581,6 @@ async def rebuild_catalogue(force=False):
                 group = groups.get(group_id)
 
                 if group is None:
-
                     group = {
                         "_id": group_id,
 
@@ -709,29 +622,19 @@ async def rebuild_catalogue(force=False):
                 )
 
                 if parsed["quality"]:
-                    group["qualities"].add(
-                        parsed["quality"]
-                    )
+                    group["qualities"].add(parsed["quality"])
 
                 if parsed["language"]:
-                    group["languages"].add(
-                        parsed["language"]
-                    )
+                    group["languages"].add(parsed["language"])
 
                 if parsed["source"]:
-                    group["sources"].add(
-                        parsed["source"]
-                    )
+                    group["sources"].add(parsed["source"])
 
                 if parsed["codec"]:
-                    group["codecs"].add(
-                        parsed["codec"]
-                    )
+                    group["codecs"].add(parsed["codec"])
 
                 if parsed["season"] is not None:
-                    group["seasons"].add(
-                        parsed["season"]
-                    )
+                    group["seasons"].add(parsed["season"])
 
                 if (
                     parsed["season"] is not None
@@ -747,15 +650,13 @@ async def rebuild_catalogue(force=False):
                 if document.get("cover"):
                     group["has_cover"] = True
 
-            # Do not erase an existing catalogue if
-            # the parser detects zero valid groups.
+            # Never erase a valid existing catalogue if
+            # this parser detects zero groups.
             if scanned > 0 and not groups:
-
                 raise RuntimeError(
                     "No video files were detected. "
-                    "Catalogue was not replaced. "
-                    "Check file_type, mime_type and file_name "
-                    "in the source collection."
+                    "Existing catalogue was not replaced. "
+                    "Check file_type, mime_type and file_name."
                 )
 
             generation = hashlib.sha1(
@@ -774,16 +675,25 @@ async def rebuild_catalogue(force=False):
                     reverse=True
                 )
 
-                languages = sorted(
-                    group["languages"]
-                )
+                languages = sorted(group["languages"])
+                seasons = sorted(group["seasons"])
+                episodes = sorted(group["episodes"])
 
-                seasons = sorted(
-                    group["seasons"]
-                )
+                # User-facing episode list:
+                # 01, 02, 03
+                episode_numbers = sorted({
+                    episode_number
+                    for season_number, episode_number in episodes
+                })
 
-                episodes = sorted(
-                    group["episodes"]
+                episode_labels = [
+                    f"{number:02d}"
+                    for number in episode_numbers
+                ]
+
+                print_label = format_print(
+                    group["sources"],
+                    qualities
                 )
 
                 catalogue_document = {
@@ -799,14 +709,18 @@ async def rebuild_catalogue(force=False):
                     "qualities": qualities,
                     "quality": " / ".join(qualities) or None,
 
+                    "sources": sorted(group["sources"]),
+                    "print": print_label,
+
                     "languages": languages,
                     "language": " / ".join(languages) or None,
 
-                    "sources": sorted(group["sources"]),
                     "codecs": sorted(group["codecs"]),
 
                     "seasons": seasons,
                     "total_seasons": len(seasons),
+
+                    "episodes": episode_labels,
                     "total_episodes": len(episodes),
 
                     "file_count": group["file_count"],
@@ -837,7 +751,6 @@ async def rebuild_catalogue(force=False):
                 )
 
                 if len(operations) >= BATCH_SIZE:
-
                     await CATALOG_COLLECTION.bulk_write(
                         operations,
                         ordered=False
@@ -846,24 +759,19 @@ async def rebuild_catalogue(force=False):
                     operations.clear()
 
             if operations:
-
                 await CATALOG_COLLECTION.bulk_write(
                     operations,
                     ordered=False
                 )
 
-            # Delete stale entries only after successful writes.
+            # Remove stale catalogue records only after
+            # successful processing and writes.
             await CATALOG_COLLECTION.delete_many({
-                "generation": {
-                    "$ne": generation
-                }
+                "generation": {"$ne": generation}
             })
 
             await CATALOG_COLLECTION.create_index(
-                [
-                    ("type", 1),
-                    ("normalized_title", 1)
-                ]
+                [("type", 1), ("normalized_title", 1)]
             )
 
             await CATALOG_COLLECTION.create_index(
@@ -876,10 +784,7 @@ async def rebuild_catalogue(force=False):
 
             _LAST_BUILD = time.time()
 
-            elapsed = round(
-                time.time() - started,
-                2
-            )
+            elapsed = round(time.time() - started, 2)
 
             logger.info(
                 "Catalogue built: scanned=%s detected=%s groups=%s skipped=%s time=%ss",
@@ -900,12 +805,9 @@ async def rebuild_catalogue(force=False):
             }
 
         except Exception as error:
-
             _BUILD_ERROR = str(error)
 
-            logger.exception(
-                "Catalogue rebuild failed."
-            )
+            logger.exception("Catalogue rebuild failed.")
 
             return {
                 "success": False,
@@ -919,7 +821,6 @@ async def rebuild_catalogue(force=False):
 # ============================================================
 # CATALOGUE SEARCH
 # ============================================================
-
 
 async def get_catalogue(
     query="",
@@ -963,10 +864,12 @@ async def get_catalogue(
                 "tmdb_query": 1,
                 "type": 1,
                 "year": 1,
+                "print": 1,
                 "quality": 1,
                 "qualities": 1,
                 "language": 1,
                 "languages": 1,
+                "episodes": 1,
                 "has_cover": 1,
                 "total_seasons": 1,
                 "total_episodes": 1,
@@ -988,11 +891,7 @@ async def get_catalogue(
             continue
 
         items.append({
-            # Original MongoDB media ID.
-            # Details API and delivery API need this ID.
             "id": str(source_id),
-
-            # Catalogue group ID is kept separately.
             "catalogId": str(document["_id"]),
 
             "title": document.get("title", ""),
@@ -1005,8 +904,12 @@ async def get_catalogue(
             "type": document.get("type", "movie"),
             "year": document.get("year"),
 
+            "print": document.get("print"),
+
             "quality": document.get("quality"),
             "qualities": document.get("qualities", []),
+
+            "episodes": document.get("episodes", []),
 
             "language": document.get("language"),
             "languages": document.get("languages", []),
@@ -1048,12 +951,12 @@ async def get_catalogue(
         }
     }
 
+
 # ============================================================
 # CATALOGUE STATUS
 # ============================================================
 
 async def catalogue_status():
-
     count = await CATALOG_COLLECTION.count_documents({})
 
     return {
@@ -1069,14 +972,10 @@ async def catalogue_status():
 # BACKGROUND STARTUP
 # ============================================================
 
-
 async def start_catalogue_engine():
     try:
         await CATALOG_COLLECTION.create_index(
-            [
-                ("type", 1),
-                ("normalized_title", 1)
-            ]
+            [("type", 1), ("normalized_title", 1)]
         )
 
         count = await CATALOG_COLLECTION.count_documents({})
