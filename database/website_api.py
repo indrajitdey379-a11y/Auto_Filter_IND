@@ -1,15 +1,32 @@
 
 """
 CHITROBARI WEBSITE API
-Single MongoDB Database Edition
+======================
 
+Architecture:
 Website -> Railway Bot API -> MongoDB
-Read-only API. Telegram routes remain untouched.
+
+Original collection:
+    IND_BOTZ
+
+Prepared catalogue:
+    CHITROBARI_CATALOG
+
+Features:
+    - API key authentication
+    - Prepared catalogue search
+    - Movie / Series filter
+    - Server-side pagination
+    - Catalogue status
+    - Background catalogue builder
+    - Automatic periodic rebuild
+    - Single MongoDB database
+    - Existing Telegram routes remain untouched
 """
 
 import os
-import re
 import hmac
+import asyncio
 import logging
 
 from aiohttp import web
@@ -17,18 +34,30 @@ from aiohttp import web
 from info import COLLECTION_NAME
 from database.ia_filterdb import db
 
+from database.catalog_engine import (
+    get_catalogue,
+    rebuild_catalogue,
+    catalogue_status,
+    start_catalogue_engine
+)
+
 
 logger = logging.getLogger(__name__)
 
 API_PREFIX = "/api/website"
-API_KEY = os.environ.get("WEBSITE_API_KEY", "").strip()
+
+API_KEY = os.environ.get(
+    "WEBSITE_API_KEY",
+    ""
+).strip()
 
 DEFAULT_LIMIT = 20
-MAX_LIMIT = 100
+MAX_LIMIT = 50
 MAX_SEARCH_LENGTH = 150
 
-# Only one MongoDB collection
-media_collection = db[str(COLLECTION_NAME)]
+CATALOG_REFRESH_INTERVAL = 1800
+
+_BACKGROUND_TASK = None
 
 
 # ============================================================
@@ -38,12 +67,15 @@ media_collection = db[str(COLLECTION_NAME)]
 @web.middleware
 async def website_auth(request, handler):
 
-    # Do not interfere with existing bot routes
+    # Do not interfere with Telegram bot routes.
     if not request.path.startswith(API_PREFIX + "/"):
         return await handler(request)
 
     if not API_KEY:
-        logger.error("WEBSITE_API_KEY is missing.")
+
+        logger.error(
+            "WEBSITE_API_KEY is missing."
+        )
 
         return web.json_response(
             {
@@ -54,10 +86,15 @@ async def website_auth(request, handler):
         )
 
     supplied_key = request.headers.get(
-        "X-API-Key", ""
+        "X-API-Key",
+        ""
     ).strip()
 
-    if not hmac.compare_digest(supplied_key, API_KEY):
+    if not hmac.compare_digest(
+        supplied_key,
+        API_KEY
+    ):
+
         return web.json_response(
             {
                 "success": False,
@@ -73,182 +110,222 @@ async def website_auth(request, handler):
 # RESPONSE HELPERS
 # ============================================================
 
-def error_response(message, status=400):
-    return web.json_response(
-        {
-            "success": False,
-            "error": message
-        },
-        status=status
-    )
-
-
 def success_response(data=None, status=200):
 
-    response = {"success": True}
+    response = {
+        "success": True
+    }
 
     if isinstance(data, dict):
         response.update(data)
 
-    return web.json_response(response, status=status)
+    return web.json_response(
+        response,
+        status=status
+    )
+
+
+def error_response(
+    message,
+    status=400,
+    extra=None
+):
+
+    response = {
+        "success": False,
+        "error": message
+    }
+
+    if isinstance(extra, dict):
+        response.update(extra)
+
+    return web.json_response(
+        response,
+        status=status
+    )
 
 
 # ============================================================
 # REQUEST VALIDATION
 # ============================================================
 
-def get_limit(request):
+def get_query(request):
 
-    try:
-        limit = int(
-            request.query.get("limit", DEFAULT_LIMIT)
-        )
-    except (TypeError, ValueError):
-        raise ValueError("Invalid pagination limit.")
-
-    return max(1, min(limit, MAX_LIMIT))
-
-
-def get_search_query(request):
-
-    query = request.query.get("q", "").strip()
+    query = request.query.get(
+        "q",
+        ""
+    ).strip()
 
     if len(query) > MAX_SEARCH_LENGTH:
-        raise ValueError("Search query is too long.")
+
+        raise ValueError(
+            "Search query is too long."
+        )
 
     return query
 
 
-def get_cursor(request):
+def get_media_type(request):
 
-    cursor = request.query.get("after", "").strip()
+    media_type = request.query.get(
+        "type",
+        ""
+    ).strip().lower()
 
-    if len(cursor) > 500:
-        raise ValueError("Invalid pagination cursor.")
+    if media_type in ("", "all"):
+        return None
 
-    return cursor
+    if media_type not in ("movie", "series"):
 
+        raise ValueError(
+            "Invalid media type. Use movie or series."
+        )
 
-# ============================================================
-# MONGODB FILTER
-# ============================================================
-
-def build_mongo_filter(query="", after=""):
-
-    conditions = []
-
-    if query:
-        conditions.append({
-            "file_name": {
-                "$regex": re.escape(query),
-                "$options": "i"
-            }
-        })
-
-    if after:
-        conditions.append({
-            "_id": {"$gt": after}
-        })
-
-    if not conditions:
-        return {}
-
-    if len(conditions) == 1:
-        return conditions[0]
-
-    return {"$and": conditions}
+    return media_type
 
 
-# ============================================================
-# DOCUMENT FORMATTER
-# ============================================================
+def get_page(request):
 
-PROJECTION = {
-    "_id": 1,
-    "file_name": 1,
-    "file_size": 1,
-    "file_type": 1,
-    "mime_type": 1,
-    "caption": 1,
-    "cover": 1
-}
+    try:
+        page = int(
+            request.query.get(
+                "page",
+                1
+            )
+        )
+
+    except (TypeError, ValueError):
+
+        raise ValueError(
+            "Invalid page number."
+        )
+
+    if page < 1:
+        raise ValueError(
+            "Page number must be greater than zero."
+        )
+
+    return min(page, 100000)
 
 
-def format_media_document(document):
+def get_limit(request):
 
-    return {
-        "file_id": str(document.get("_id", "")),
-        "file_name": document.get("file_name", ""),
-        "file_size": document.get("file_size", 0),
-        "file_type": document.get("file_type"),
-        "mime_type": document.get("mime_type"),
-        "caption": document.get("caption"),
-        "cover": document.get("cover")
-    }
+    try:
+        limit = int(
+            request.query.get(
+                "limit",
+                DEFAULT_LIMIT
+            )
+        )
+
+    except (TypeError, ValueError):
+
+        raise ValueError(
+            "Invalid pagination limit."
+        )
+
+    return max(
+        1,
+        min(limit, MAX_LIMIT)
+    )
 
 
 # ============================================================
-# CATALOG API
+# CATALOGUE API
 # ============================================================
 
 async def catalog(request):
 
     try:
-        limit = get_limit(request)
-        query = get_search_query(request)
-        after = get_cursor(request)
 
-        mongo_filter = build_mongo_filter(
+        query = get_query(request)
+
+        media_type = get_media_type(
+            request
+        )
+
+        page = get_page(
+            request
+        )
+
+        limit = get_limit(
+            request
+        )
+
+        # Read only the prepared catalogue.
+        # Never scan the original IND_BOTZ collection here.
+
+        result = await get_catalogue(
             query=query,
-            after=after
+            media_type=media_type,
+            page=page,
+            limit=limit
         )
 
-        cursor = (
-            media_collection.find(
-                mongo_filter,
-                PROJECTION
-            )
-            .sort("_id", 1)
-            .limit(limit + 1)
+        items = result.get(
+            "items",
+            []
         )
 
-        documents = await cursor.to_list(
-            length=limit + 1
+        pagination = result.get(
+            "pagination",
+            {}
         )
 
-        has_more = len(documents) > limit
-
-        if has_more:
-            documents = documents[:limit]
-
-        files = [
-            format_media_document(document)
-            for document in documents
-        ]
-
-        next_cursor = None
-
-        if has_more and files:
-            next_cursor = files[-1]["file_id"]
+        summary = result.get(
+            "summary",
+            {}
+        )
 
         return success_response({
-            "files": files,
-            "count": len(files),
-            "limit": limit,
+
+            "mode": (
+                "search"
+                if query
+                else "browse"
+            ),
+
             "query": query,
-            "next_cursor": next_cursor,
-            "has_more": has_more,
-            "database_count": 1
+
+            "type": (
+                media_type
+                if media_type
+                else "all"
+            ),
+
+            "items": items,
+
+            "pagination": pagination,
+
+            "summary": summary,
+
+            "database_count": 1,
+
+            "catalogue_source": (
+                "CHITROBARI_CATALOG"
+            ),
+
+            "original_collection": (
+                str(COLLECTION_NAME)
+            )
+
         })
 
-    except ValueError as e:
-        return error_response(str(e), 400)
-
-    except Exception:
-        logger.exception("Website catalogue API failed.")
+    except ValueError as error:
 
         return error_response(
-            "Unable to load catalogue.",
+            str(error),
+            400
+        )
+
+    except Exception:
+
+        logger.exception(
+            "Prepared catalogue API failed."
+        )
+
+        return error_response(
+            "Unable to load prepared catalogue.",
             500
         )
 
@@ -260,9 +337,23 @@ async def catalog(request):
 async def health(request):
 
     return success_response({
-        "message": "ChitroBari Website API is running.",
+
+        "message": (
+            "ChitroBari Website API is running."
+        ),
+
         "database_count": 1,
-        "read_only": True
+
+        "read_only": True,
+
+        "catalogue_collection": (
+            "CHITROBARI_CATALOG"
+        ),
+
+        "source_collection": (
+            str(COLLECTION_NAME)
+        )
+
     })
 
 
@@ -273,20 +364,174 @@ async def health(request):
 async def database_status(request):
 
     try:
-        await db.command("ping")
+
+        await db.command(
+            "ping"
+        )
+
+        status = await catalogue_status()
 
         return success_response({
+
             "database": "connected",
-            "collection": str(COLLECTION_NAME)
+
+            "source_collection": (
+                str(COLLECTION_NAME)
+            ),
+
+            "catalogue_collection": (
+                "CHITROBARI_CATALOG"
+            ),
+
+            "database_count": 1,
+
+            "catalogue": status
+
         })
 
     except Exception:
-        logger.exception("MongoDB connection check failed.")
+
+        logger.exception(
+            "Database status check failed."
+        )
+
+        return error_response(
+            "MongoDB connection failed.",
+            503
+        )
+
+
+# ============================================================
+# MANUAL CATALOGUE REBUILD
+# ============================================================
+
+async def rebuild(request):
+
+    try:
+
+        status = await catalogue_status()
+
+        if status.get("building"):
+
+            return success_response({
+
+                "message": (
+                    "Catalogue rebuild is already running."
+                ),
+
+                "building": True
+
+            }, status=202)
+
+        # Run the builder in the background.
+        asyncio.create_task(
+            rebuild_catalogue(force=True)
+        )
 
         return success_response({
-            "database": "disconnected",
-            "collection": str(COLLECTION_NAME)
-        })
+
+            "message": (
+                "Catalogue rebuild has started."
+            ),
+
+            "building": True
+
+        }, status=202)
+
+    except Exception:
+
+        logger.exception(
+            "Could not start catalogue rebuild."
+        )
+
+        return error_response(
+            "Could not start catalogue rebuild.",
+            500
+        )
+
+
+# ============================================================
+# AUTOMATIC REFRESH LOOP
+# ============================================================
+
+async def catalogue_refresh_loop():
+
+    logger.info(
+        "Catalogue automatic refresh loop started."
+    )
+
+    while True:
+
+        try:
+
+            await asyncio.sleep(
+                CATALOG_REFRESH_INTERVAL
+            )
+
+            status = await catalogue_status()
+
+            if status.get("building"):
+                continue
+
+            logger.info(
+                "Starting scheduled catalogue refresh."
+            )
+
+            await rebuild_catalogue(
+                force=True
+            )
+
+        except asyncio.CancelledError:
+
+            logger.info(
+                "Catalogue refresh loop stopped."
+            )
+
+            raise
+
+        except Exception:
+
+            logger.exception(
+                "Scheduled catalogue refresh failed."
+            )
+
+            await asyncio.sleep(60)
+
+
+# ============================================================
+# STARTUP INITIALIZATION
+# ============================================================
+
+async def initialize_catalogue():
+
+    global _BACKGROUND_TASK
+
+    try:
+
+        logger.info(
+            "Initializing ChitroBari Catalogue Engine."
+        )
+
+        await start_catalogue_engine()
+
+        if (
+            _BACKGROUND_TASK is None
+            or _BACKGROUND_TASK.done()
+        ):
+
+            _BACKGROUND_TASK = asyncio.create_task(
+                catalogue_refresh_loop()
+            )
+
+        logger.info(
+            "Catalogue Engine initialization completed."
+        )
+
+    except Exception:
+
+        logger.exception(
+            "Catalogue Engine initialization failed."
+        )
 
 
 # ============================================================
@@ -300,35 +545,94 @@ def setup_website_api(app):
         "_chitrobari_website_api_registered",
         False
     ):
-        logger.warning("Website API already registered.")
+
+        logger.warning(
+            "Website API already registered."
+        )
+
         return
 
-    app.middlewares.append(website_auth)
+    # Add API authentication middleware.
+    app.middlewares.append(
+        website_auth
+    )
 
+    # Health.
     app.router.add_get(
         "/api/website/health",
         health
     )
 
+    # MongoDB and catalogue status.
     app.router.add_get(
         "/api/website/database-status",
         database_status
     )
 
+    # Prepared catalogue.
     app.router.add_get(
         "/api/website/catalog",
         catalog
     )
 
+    # Authenticated manual rebuild.
+    app.router.add_post(
+        "/api/website/catalog/rebuild",
+        rebuild
+    )
+
     app._chitrobari_website_api_registered = True
 
-    logger.info("==========================================")
-    logger.info("CHITROBARI WEBSITE API STARTED")
-    logger.info("MongoDB: Single Database")
-    logger.info("Collection: %s", COLLECTION_NAME)
-    logger.info("Catalogue: /api/website/catalog")
-    logger.info("Health: /api/website/health")
-    logger.info("Database Status: /api/website/database-status")
-    logger.info("Website API: READ ONLY")
-    logger.info("Existing Telegram routes: Unchanged")
-    logger.info("==========================================")
+    # Start background initialization.
+    asyncio.get_running_loop().create_task(
+        initialize_catalogue()
+    )
+
+    logger.info(
+        "=========================================="
+    )
+
+    logger.info(
+        "CHITROBARI WEBSITE API STARTED"
+    )
+
+    logger.info(
+        "MongoDB: SINGLE DATABASE"
+    )
+
+    logger.info(
+        "Source: %s",
+        COLLECTION_NAME
+    )
+
+    logger.info(
+        "Catalogue: CHITROBARI_CATALOG"
+    )
+
+    logger.info(
+        "Catalogue API: /api/website/catalog"
+    )
+
+    logger.info(
+        "Health API: /api/website/health"
+    )
+
+    logger.info(
+        "Status API: /api/website/database-status"
+    )
+
+    logger.info(
+        "Rebuild API: /api/website/catalog/rebuild"
+    )
+
+    logger.info(
+        "Website API: AUTHENTICATED"
+    )
+
+    logger.info(
+        "Existing Telegram routes: UNCHANGED"
+    )
+
+    logger.info(
+        "=========================================="
+    )
