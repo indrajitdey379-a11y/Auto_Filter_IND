@@ -972,6 +972,10 @@ async def catalogue_status():
 # BACKGROUND STARTUP
 # ============================================================
 
+# ============================================================
+# BACKGROUND STARTUP
+# ============================================================
+
 async def start_catalogue_engine():
     try:
         await CATALOG_COLLECTION.create_index(
@@ -980,9 +984,25 @@ async def start_catalogue_engine():
 
         count = await CATALOG_COLLECTION.count_documents({})
 
+        outdated = await CATALOG_COLLECTION.count_documents({
+            "catalog_version": {"$ne": CATALOG_VERSION}
+        })
+
         if count == 0:
             logger.info(
-                "Catalogue is empty. Starting initial build."
+                "Catalogue is empty. Starting initial full build."
+            )
+
+            asyncio.create_task(
+                rebuild_catalogue(force=True)
+            )
+
+        elif outdated > 0:
+            logger.warning(
+                "Old catalogue version detected: %s outdated groups. "
+                "Starting one-time migration rebuild. "
+                "Existing catalogue will remain available until rebuild completes.",
+                outdated
             )
 
             asyncio.create_task(
@@ -991,8 +1011,8 @@ async def start_catalogue_engine():
 
         else:
             logger.info(
-                "Existing catalogue found: %s groups. "
-                "Skipping unnecessary full rebuild on startup.",
+                "Catalogue is up to date: %s groups. "
+                "No startup rebuild required.",
                 count
             )
 
