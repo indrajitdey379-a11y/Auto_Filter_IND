@@ -20,7 +20,9 @@ Features:
     - Catalogue status
     - Background catalogue builder
     - Automatic periodic rebuild
-    - Single MongoDB database
+    - Media details API
+    - Movie variants
+    - Series seasons and episodes
     - Existing Telegram routes remain untouched
 """
 
@@ -32,13 +34,19 @@ import logging
 from aiohttp import web
 
 from info import COLLECTION_NAME
-from database.ia_filterdb import db
+from database.ia_filterdb import (
+    db,
+    get_file_details,
+    get_search_results,
+)
 
 from database.catalog_engine import (
     get_catalogue,
     rebuild_catalogue,
     catalogue_status,
-    start_catalogue_engine
+    start_catalogue_engine,
+    parse_media,
+    normalize_title,
 )
 
 
@@ -253,7 +261,7 @@ async def catalog(request):
         )
 
         # Read only the prepared catalogue.
-        # Never scan the original IND_BOTZ collection here.
+        # Never scan the original collection here.
 
         result = await get_catalogue(
             query=query,
@@ -326,6 +334,290 @@ async def catalog(request):
 
         return error_response(
             "Unable to load prepared catalogue.",
+            500
+        )
+
+
+# ============================================================
+# MEDIA DETAILS API
+# ============================================================
+
+async def media_details(request):
+
+    try:
+
+        file_id = request.match_info.get(
+            "id",
+            ""
+        ).strip()
+
+        if not file_id:
+
+            return error_response(
+                "Media ID is required.",
+                400
+            )
+
+        # Find selected file in the bot database.
+        selected_files = await get_file_details(
+            file_id
+        )
+
+        if not selected_files:
+
+            return error_response(
+                "Media not found.",
+                404
+            )
+
+        selected = selected_files[0]
+
+        selected_name = getattr(
+            selected,
+            "file_name",
+            ""
+        )
+
+        selected_type = getattr(
+            selected,
+            "file_type",
+            None
+        )
+
+        selected_mime = getattr(
+            selected,
+            "mime_type",
+            None
+        )
+
+        parsed_selected = parse_media(
+            selected_name,
+            selected_type,
+            selected_mime
+        )
+
+        if not parsed_selected:
+
+            return error_response(
+                "Unable to identify this media.",
+                404
+            )
+
+        title = parsed_selected["title"]
+
+        media_type = parsed_selected["type"]
+
+        year = parsed_selected["year"]
+
+        normalized_title = normalize_title(
+            title
+        )
+
+        # Search matching indexed media.
+        files, _, _ = await get_search_results(
+            chat_id=None,
+            query=title,
+            max_results=500,
+            offset=0,
+            filter=False
+        )
+
+        variants = []
+        episodes = {}
+
+        for item in files:
+
+            filename = getattr(
+                item,
+                "file_name",
+                ""
+            )
+
+            parsed = parse_media(
+                filename,
+                getattr(item, "file_type", None),
+                getattr(item, "mime_type", None)
+            )
+
+            if not parsed:
+                continue
+
+            if parsed["type"] != media_type:
+                continue
+
+            if normalize_title(
+                parsed["title"]
+            ) != normalized_title:
+                continue
+
+            if (
+                media_type == "movie"
+                and parsed["year"] != year
+            ):
+                continue
+
+            item_id = str(
+                getattr(item, "file_id", "")
+            )
+
+            if not item_id:
+                continue
+
+            variant = {
+
+                "id": item_id,
+
+                "quality": parsed.get(
+                    "quality"
+                ),
+
+                "resolution": parsed.get(
+                    "quality"
+                ),
+
+                "source": parsed.get(
+                    "source"
+                ),
+
+                "codec": parsed.get(
+                    "codec"
+                ),
+
+                "audio": None,
+
+                "language": parsed.get(
+                    "language"
+                ),
+
+                "fileSize": getattr(
+                    item,
+                    "file_size",
+                    0
+                )
+
+            }
+
+            if media_type == "movie":
+
+                variants.append(
+                    variant
+                )
+
+            else:
+
+                season = parsed.get(
+                    "season"
+                )
+
+                episode = parsed.get(
+                    "episode"
+                )
+
+                if season is None or episode is None:
+                    continue
+
+                if season not in episodes:
+                    episodes[season] = {}
+
+                if episode not in episodes[season]:
+                    episodes[season][episode] = []
+
+                episodes[season][episode].append(
+                    variant
+                )
+
+        # Movie response.
+        if media_type == "movie":
+
+            if not variants:
+
+                return error_response(
+                    "No playable files found.",
+                    404
+                )
+
+            data = {
+
+                "id": file_id,
+
+                "title": title,
+
+                "type": "movie",
+
+                "year": year,
+
+                "variants": variants
+
+            }
+
+        # Series response.
+        else:
+
+            seasons = []
+
+            for season_number in sorted(
+                episodes
+            ):
+
+                episode_list = []
+
+                for episode_number in sorted(
+                    episodes[season_number]
+                ):
+
+                    episode_list.append({
+
+                        "episodeNumber": episode_number,
+
+                        "title": (
+                            f"Episode {episode_number}"
+                        ),
+
+                        "variants": (
+                            episodes[season_number][episode_number]
+                        )
+
+                    })
+
+                seasons.append({
+
+                    "seasonNumber": season_number,
+
+                    "episodes": episode_list
+
+                })
+
+            if not seasons:
+
+                return error_response(
+                    "No episodes found.",
+                    404
+                )
+
+            data = {
+
+                "id": file_id,
+
+                "title": title,
+
+                "type": "series",
+
+                "seasons": seasons
+
+            }
+
+        return success_response({
+            "data": data
+        })
+
+    except Exception:
+
+        logger.exception(
+            "Website media details API failed."
+        )
+
+        return error_response(
+            "Unable to load media details.",
             500
         )
 
@@ -575,6 +867,12 @@ def setup_website_api(app):
         catalog
     )
 
+    # Media details.
+    app.router.add_get(
+        "/api/website/media/{id}",
+        media_details
+    )
+
     # Authenticated manual rebuild.
     app.router.add_post(
         "/api/website/catalog/rebuild",
@@ -611,6 +909,10 @@ def setup_website_api(app):
 
     logger.info(
         "Catalogue API: /api/website/catalog"
+    )
+
+    logger.info(
+        "Media API: /api/website/media/{id}"
     )
 
     logger.info(
