@@ -1,56 +1,58 @@
 
 """
 CHITROBARI WEBSITE API
-======================
+Version: 4.0
 
 Architecture:
 Website -> Railway Bot API -> MongoDB
 
 Original collection:
-    IND_BOTZ
+    IND_BOTZ (read only)
 
-Prepared catalogue:
+Catalogue:
     CHITROBARI_CATALOG
+
+File mapping:
+    CHITROBARI_CATALOG_FILES
 
 Features:
     - API key authentication
-    - Prepared catalogue search
-    - Movie / Series filter
-    - Server-side pagination
-    - Catalogue status
-    - Background catalogue builder
-    - Automatic periodic rebuild
-    - Media details API
+    - TMDB verified catalogue
     - Movie variants
     - Series seasons and episodes
-    - Existing Telegram routes remain untouched
+    - Combined season packs
+    - Multiple quality/language variants
+    - Catalogue status
+    - Manual rebuild
+    - Automatic refresh
 """
 
 import os
 import hmac
 import asyncio
 import logging
+import re
 
 from aiohttp import web
 
 from info import COLLECTION_NAME
-from database.ia_filterdb import (
-    db,
-    get_file_details,
-    get_search_results,
-)
+
+from database.ia_filterdb import db, get_file_details
 
 from database.catalog_engine import (
     get_catalogue,
     rebuild_catalogue,
     catalogue_status,
     start_catalogue_engine,
-    parse_media,
-    normalize_title,
 )
 
 
 logger = logging.getLogger(__name__)
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
 
 API_PREFIX = "/api/website"
 
@@ -65,6 +67,9 @@ MAX_SEARCH_LENGTH = 150
 
 CATALOG_REFRESH_INTERVAL = 1800
 
+CATALOG_COLLECTION = db["CHITROBARI_CATALOG"]
+FILES_COLLECTION = db["CHITROBARI_CATALOG_FILES"]
+
 _BACKGROUND_TASK = None
 
 
@@ -75,14 +80,12 @@ _BACKGROUND_TASK = None
 @web.middleware
 async def website_auth(request, handler):
 
-    # Do not interfere with Telegram bot routes.
     if not request.path.startswith(API_PREFIX + "/"):
         return await handler(request)
 
     if not API_KEY:
-
         logger.error(
-            "WEBSITE_API_KEY is missing."
+            "[WEBSITE API] WEBSITE_API_KEY is not configured."
         )
 
         return web.json_response(
@@ -102,7 +105,6 @@ async def website_auth(request, handler):
         supplied_key,
         API_KEY
     ):
-
         return web.json_response(
             {
                 "success": False,
@@ -133,11 +135,7 @@ def success_response(data=None, status=200):
     )
 
 
-def error_response(
-    message,
-    status=400,
-    extra=None
-):
+def error_response(message, status=400, extra=None):
 
     response = {
         "success": False,
@@ -165,7 +163,6 @@ def get_query(request):
     ).strip()
 
     if len(query) > MAX_SEARCH_LENGTH:
-
         raise ValueError(
             "Search query is too long."
         )
@@ -184,7 +181,6 @@ def get_media_type(request):
         return None
 
     if media_type not in ("movie", "series"):
-
         raise ValueError(
             "Invalid media type. Use movie or series."
         )
@@ -196,14 +192,10 @@ def get_page(request):
 
     try:
         page = int(
-            request.query.get(
-                "page",
-                1
-            )
+            request.query.get("page", 1)
         )
 
     except (TypeError, ValueError):
-
         raise ValueError(
             "Invalid page number."
         )
@@ -227,7 +219,6 @@ def get_limit(request):
         )
 
     except (TypeError, ValueError):
-
         raise ValueError(
             "Invalid pagination limit."
         )
@@ -235,6 +226,59 @@ def get_limit(request):
     return max(
         1,
         min(limit, MAX_LIMIT)
+    )
+
+
+# ============================================================
+# SERIALIZATION HELPERS
+# ============================================================
+
+def safe_int(value, default=0):
+
+    try:
+        return int(value or 0)
+
+    except (TypeError, ValueError):
+        return default
+
+
+def make_variant(document):
+
+    """
+    Convert one indexed file mapping into a Website variant.
+    """
+
+    return {
+        "id": str(document.get("file_id") or ""),
+        "fileName": document.get("file_name", ""),
+        "quality": document.get("quality"),
+        "resolution": document.get("quality"),
+        "source": document.get("source"),
+        "codec": document.get("codec"),
+        "audio": None,
+        "language": document.get("language"),
+        "fileSize": safe_int(
+            document.get("file_size")
+        ),
+    }
+
+
+def sort_variants(variants):
+
+    def quality_value(item):
+
+        quality = str(
+            item.get("quality") or ""
+        )
+
+        return safe_int(
+            re.sub(r"\D", "", quality)
+        )
+
+    return sorted(
+        variants,
+        key=quality_value,
+        reverse=True
     )
 
 
@@ -247,42 +291,16 @@ async def catalog(request):
     try:
 
         query = get_query(request)
+        media_type = get_media_type(request)
 
-        media_type = get_media_type(
-            request
-        )
-
-        page = get_page(
-            request
-        )
-
-        limit = get_limit(
-            request
-        )
-
-        # Read only the prepared catalogue.
-        # Never scan the original collection here.
+        page = get_page(request)
+        limit = get_limit(request)
 
         result = await get_catalogue(
             query=query,
             media_type=media_type,
             page=page,
             limit=limit
-        )
-
-        items = result.get(
-            "items",
-            []
-        )
-
-        pagination = result.get(
-            "pagination",
-            {}
-        )
-
-        summary = result.get(
-            "summary",
-            {}
         )
 
         return success_response({
@@ -301,21 +319,28 @@ async def catalog(request):
                 else "all"
             ),
 
-            "items": items,
+            "items": result.get(
+                "items",
+                []
+            ),
 
-            "pagination": pagination,
+            "pagination": result.get(
+                "pagination",
+                {}
+            ),
 
-            "summary": summary,
+            "summary": result.get(
+                "summary",
+                {}
+            ),
 
-            "database_count": 1,
-
-            "catalogue_source": (
+            "catalogueSource": (
                 "CHITROBARI_CATALOG"
             ),
 
-            "original_collection": (
+            "originalCollection": (
                 str(COLLECTION_NAME)
-            )
+            ),
 
         })
 
@@ -329,13 +354,312 @@ async def catalog(request):
     except Exception:
 
         logger.exception(
-            "Prepared catalogue API failed."
+            "[WEBSITE API] Catalogue search failed."
         )
 
         return error_response(
-            "Unable to load prepared catalogue.",
+            "Unable to load catalogue.",
             500
         )
+
+
+# ============================================================
+# FIND FILE MAPPING
+# ============================================================
+
+async def find_file_mapping(file_id, selected):
+
+    """
+    Find the group mapping for the selected Telegram file.
+
+    The original source collection is not modified.
+    """
+
+    mapping = await FILES_COLLECTION.find_one({
+        "file_id": str(file_id)
+    })
+
+    if mapping:
+        return mapping
+
+    # Some older indexed documents may use _id
+    # as the identifier instead of file_id.
+    source_id = getattr(
+        selected,
+        "_id",
+        None
+    )
+
+    if source_id is not None:
+
+        mapping = await FILES_COLLECTION.find_one({
+            "file_id": str(source_id)
+        })
+
+        if mapping:
+            return mapping
+
+    return None
+
+
+# ============================================================
+# GROUP FILES
+# ============================================================
+
+async def get_group_files(group_id):
+
+    cursor = (
+        FILES_COLLECTION.find({
+            "group_id": group_id
+        })
+        .sort([
+            ("season", 1),
+            ("episode", 1),
+            ("file_name", 1)
+        ])
+    )
+
+    records = []
+
+    async for document in cursor:
+        records.append(document)
+
+    return records
+
+
+# ============================================================
+# MOVIE DETAILS
+# ============================================================
+
+def build_movie_response(
+    group,
+    records,
+    requested_id
+):
+
+    variants = []
+
+    for record in records:
+
+        variant = make_variant(record)
+
+        if not variant["id"]:
+            continue
+
+        variants.append(variant)
+
+    variants = sort_variants(variants)
+
+    return {
+
+        "id": requested_id,
+
+        "catalogId": str(
+            group.get("_id", "")
+        ),
+
+        "tmdbId": group.get("tmdb_id"),
+
+        "title": group.get("title", ""),
+
+        "type": "movie",
+
+        "year": group.get("year"),
+
+        "overview": group.get(
+            "overview",
+            ""
+        ),
+
+        "posterPath": group.get(
+            "poster_path"
+        ),
+
+        "backdropPath": group.get(
+            "backdrop_path"
+        ),
+
+        "qualities": group.get(
+            "qualities",
+            []
+        ),
+
+        "sources": group.get(
+            "sources",
+            []
+        ),
+
+        "languages": group.get(
+            "languages",
+            []
+        ),
+
+        "fileCount": group.get(
+            "file_count",
+            len(variants)
+        ),
+
+        "fileSize": group.get(
+            "total_size",
+            0
+        ),
+
+        "variants": variants,
+
+    }
+
+
+# ============================================================
+# SERIES DETAILS
+# ============================================================
+
+def build_series_response(
+    group,
+    records,
+    requested_id
+):
+
+    seasons = {}
+
+    season_packs = []
+
+    for record in records:
+
+        variant = make_variant(record)
+
+        if not variant["id"]:
+            continue
+
+        season = record.get("season")
+        episode = record.get("episode")
+
+        is_pack = bool(
+            record.get("is_combined_pack")
+        )
+
+        # Combined season pack is separate.
+        if is_pack:
+
+            season_packs.append({
+
+                "seasonNumber": safe_int(
+                    season
+                ),
+
+                "title": (
+                    f"Season {safe_int(season)} Complete"
+                ),
+
+                "variants": [
+                    variant
+                ],
+
+            })
+
+            continue
+
+        if season is None or episode is None:
+            continue
+
+        season = safe_int(season)
+        episode = safe_int(episode)
+
+        if season not in seasons:
+            seasons[season] = {}
+
+        if episode not in seasons[season]:
+            seasons[season][episode] = []
+
+        seasons[season][episode].append(
+            variant
+        )
+
+    # Build only episodes which actually exist
+    # in the indexed Telegram collection.
+
+    season_list = []
+
+    for season_number in sorted(seasons):
+
+        episode_list = []
+
+        for episode_number in sorted(
+            seasons[season_number]
+        ):
+
+            variants = sort_variants(
+                seasons[season_number][episode_number]
+            )
+
+            episode_list.append({
+
+                "episodeNumber": episode_number,
+
+                "title": (
+                    f"Episode {episode_number:02d}"
+                ),
+
+                "variants": variants,
+
+            })
+
+        season_list.append({
+
+            "seasonNumber": season_number,
+
+            "episodes": episode_list,
+
+        })
+
+    return {
+
+        "id": requested_id,
+
+        "catalogId": str(
+            group.get("_id", "")
+        ),
+
+        "tmdbId": group.get("tmdb_id"),
+
+        "title": group.get("title", ""),
+
+        "type": "series",
+
+        "year": group.get("year"),
+
+        "overview": group.get(
+            "overview",
+            ""
+        ),
+
+        "posterPath": group.get(
+            "poster_path"
+        ),
+
+        "backdropPath": group.get(
+            "backdrop_path"
+        ),
+
+        "totalSeasons": group.get(
+            "total_seasons",
+            len(season_list)
+        ),
+
+        "totalEpisodes": group.get(
+            "total_episodes",
+            0
+        ),
+
+        "fileCount": group.get(
+            "file_count",
+            len(records)
+        ),
+
+        "seasons": season_list,
+
+        "seasonPacks": season_packs,
+
+    }
 
 
 # ============================================================
@@ -352,19 +676,17 @@ async def media_details(request):
         ).strip()
 
         if not file_id:
-
             return error_response(
                 "Media ID is required.",
                 400
             )
 
-        # Find selected file in the bot database.
+        # Get the selected original Telegram file.
         selected_files = await get_file_details(
             file_id
         )
 
         if not selected_files:
-
             return error_response(
                 "Media not found.",
                 404
@@ -372,239 +694,91 @@ async def media_details(request):
 
         selected = selected_files[0]
 
-        selected_name = getattr(
-            selected,
-            "file_name",
-            ""
+        # Resolve the TMDB verified group through
+        # the separate mapping collection.
+        mapping = await find_file_mapping(
+            file_id,
+            selected
         )
 
-        selected_type = getattr(
-            selected,
-            "file_type",
-            None
-        )
+        if not mapping:
 
-        selected_mime = getattr(
-            selected,
-            "mime_type",
-            None
-        )
-
-        parsed_selected = parse_media(
-            selected_name,
-            selected_type,
-            selected_mime
-        )
-
-        if not parsed_selected:
+            logger.warning(
+                "[DETAILS] Mapping not found for file: %s",
+                file_id
+            )
 
             return error_response(
-                "Unable to identify this media.",
+                "Catalogue mapping not found. Please rebuild the catalogue.",
                 404
             )
 
-        title = parsed_selected["title"]
+        group_id = mapping.get("group_id")
 
-        media_type = parsed_selected["type"]
+        if not group_id:
+            return error_response(
+                "Invalid catalogue mapping.",
+                500
+            )
 
-        year = parsed_selected["year"]
+        group = await CATALOG_COLLECTION.find_one({
+            "_id": group_id
+        })
 
-        normalized_title = normalize_title(
-            title
+        if not group:
+            return error_response(
+                "Catalogue group not found.",
+                404
+            )
+
+        records = await get_group_files(
+            group_id
         )
 
-        # Search matching indexed media.
-        files, _, _ = await get_search_results(
-            chat_id=None,
-            query=title,
-            max_results=500,
-            offset=0,
-            filter=False
-        )
-
-        variants = []
-        episodes = {}
-
-        for item in files:
-
-            filename = getattr(
-                item,
-                "file_name",
-                ""
+        if not records:
+            return error_response(
+                "No indexed files found for this group.",
+                404
             )
 
-            parsed = parse_media(
-                filename,
-                getattr(item, "file_type", None),
-                getattr(item, "mime_type", None)
-            )
+        media_type = group.get("type")
 
-            if not parsed:
-                continue
-
-            if parsed["type"] != media_type:
-                continue
-
-            if normalize_title(
-                parsed["title"]
-            ) != normalized_title:
-                continue
-
-            if (
-                media_type == "movie"
-                and parsed["year"] != year
-            ):
-                continue
-
-            item_id = str(
-                getattr(item, "file_id", "")
-            )
-
-            if not item_id:
-                continue
-
-            variant = {
-
-                "id": item_id,
-
-                "quality": parsed.get(
-                    "quality"
-                ),
-
-                "resolution": parsed.get(
-                    "quality"
-                ),
-
-                "source": parsed.get(
-                    "source"
-                ),
-
-                "codec": parsed.get(
-                    "codec"
-                ),
-
-                "audio": None,
-
-                "language": parsed.get(
-                    "language"
-                ),
-
-                "fileSize": getattr(
-                    item,
-                    "file_size",
-                    0
-                )
-
-            }
-
-            if media_type == "movie":
-
-                variants.append(
-                    variant
-                )
-
-            else:
-
-                season = parsed.get(
-                    "season"
-                )
-
-                episode = parsed.get(
-                    "episode"
-                )
-
-                if season is None or episode is None:
-                    continue
-
-                if season not in episodes:
-                    episodes[season] = {}
-
-                if episode not in episodes[season]:
-                    episodes[season][episode] = []
-
-                episodes[season][episode].append(
-                    variant
-                )
-
-        # Movie response.
         if media_type == "movie":
 
-            if not variants:
+            data = build_movie_response(
+                group,
+                records,
+                file_id
+            )
 
+            if not data["variants"]:
                 return error_response(
-                    "No playable files found.",
+                    "No movie variants found.",
                     404
                 )
 
-            data = {
+        elif media_type == "series":
 
-                "id": file_id,
+            data = build_series_response(
+                group,
+                records,
+                file_id
+            )
 
-                "title": title,
-
-                "type": "movie",
-
-                "year": year,
-
-                "variants": variants
-
-            }
-
-        # Series response.
-        else:
-
-            seasons = []
-
-            for season_number in sorted(
-                episodes
+            if (
+                not data["seasons"]
+                and not data["seasonPacks"]
             ):
-
-                episode_list = []
-
-                for episode_number in sorted(
-                    episodes[season_number]
-                ):
-
-                    episode_list.append({
-
-                        "episodeNumber": episode_number,
-
-                        "title": (
-                            f"Episode {episode_number}"
-                        ),
-
-                        "variants": (
-                            episodes[season_number][episode_number]
-                        )
-
-                    })
-
-                seasons.append({
-
-                    "seasonNumber": season_number,
-
-                    "episodes": episode_list
-
-                })
-
-            if not seasons:
-
                 return error_response(
-                    "No episodes found.",
+                    "No indexed episodes or season packs found.",
                     404
                 )
 
-            data = {
-
-                "id": file_id,
-
-                "title": title,
-
-                "type": "series",
-
-                "seasons": seasons
-
-            }
+        else:
+            return error_response(
+                "Unsupported media type.",
+                400
+            )
 
         return success_response({
             "data": data
@@ -613,7 +787,7 @@ async def media_details(request):
     except Exception:
 
         logger.exception(
-            "Website media details API failed."
+            "[WEBSITE API] Media details failed."
         )
 
         return error_response(
@@ -634,17 +808,21 @@ async def health(request):
             "ChitroBari Website API is running."
         ),
 
-        "database_count": 1,
+        "status": "online",
 
-        "read_only": True,
-
-        "catalogue_collection": (
+        "catalogueCollection": (
             "CHITROBARI_CATALOG"
         ),
 
-        "source_collection": (
+        "fileMappingCollection": (
+            "CHITROBARI_CATALOG_FILES"
+        ),
+
+        "sourceCollection": (
             str(COLLECTION_NAME)
-        )
+        ),
+
+        "readOnlySource": True,
 
     })
 
@@ -657,34 +835,38 @@ async def database_status(request):
 
     try:
 
-        await db.command(
-            "ping"
-        )
+        await db.command("ping")
 
         status = await catalogue_status()
+
+        mapping_count = await FILES_COLLECTION.count_documents({})
 
         return success_response({
 
             "database": "connected",
 
-            "source_collection": (
+            "sourceCollection": (
                 str(COLLECTION_NAME)
             ),
 
-            "catalogue_collection": (
+            "catalogueCollection": (
                 "CHITROBARI_CATALOG"
             ),
 
-            "database_count": 1,
+            "fileMappingCollection": (
+                "CHITROBARI_CATALOG_FILES"
+            ),
 
-            "catalogue": status
+            "catalogue": status,
+
+            "mappedFiles": mapping_count,
 
         })
 
     except Exception:
 
         logger.exception(
-            "Database status check failed."
+            "[WEBSITE API] Database status failed."
         )
 
         return error_response(
@@ -711,11 +893,10 @@ async def rebuild(request):
                     "Catalogue rebuild is already running."
                 ),
 
-                "building": True
+                "building": True,
 
             }, status=202)
 
-        # Run the builder in the background.
         asyncio.create_task(
             rebuild_catalogue(force=True)
         )
@@ -726,14 +907,14 @@ async def rebuild(request):
                 "Catalogue rebuild has started."
             ),
 
-            "building": True
+            "building": True,
 
         }, status=202)
 
     except Exception:
 
         logger.exception(
-            "Could not start catalogue rebuild."
+            "[WEBSITE API] Could not start rebuild."
         )
 
         return error_response(
@@ -749,7 +930,7 @@ async def rebuild(request):
 async def catalogue_refresh_loop():
 
     logger.info(
-        "Catalogue automatic refresh loop started."
+        "[CATALOGUE] Automatic refresh loop started."
     )
 
     while True:
@@ -766,17 +947,31 @@ async def catalogue_refresh_loop():
                 continue
 
             logger.info(
-                "Starting scheduled catalogue refresh."
+                "[CATALOGUE] Scheduled refresh started."
             )
 
-            await rebuild_catalogue(
+            result = await rebuild_catalogue(
                 force=True
             )
+
+            if result.get("success"):
+
+                logger.info(
+                    "[CATALOGUE] Scheduled refresh completed: %s",
+                    result
+                )
+
+            else:
+
+                logger.error(
+                    "[CATALOGUE] Scheduled refresh failed: %s",
+                    result
+                )
 
         except asyncio.CancelledError:
 
             logger.info(
-                "Catalogue refresh loop stopped."
+                "[CATALOGUE] Refresh loop stopped."
             )
 
             raise
@@ -784,7 +979,7 @@ async def catalogue_refresh_loop():
         except Exception:
 
             logger.exception(
-                "Scheduled catalogue refresh failed."
+                "[CATALOGUE] Scheduled refresh error."
             )
 
             await asyncio.sleep(60)
@@ -801,7 +996,11 @@ async def initialize_catalogue():
     try:
 
         logger.info(
-            "Initializing ChitroBari Catalogue Engine."
+            "=========================================="
+        )
+
+        logger.info(
+            "CHITROBARI CATALOGUE INITIALIZATION"
         )
 
         await start_catalogue_engine()
@@ -816,18 +1015,18 @@ async def initialize_catalogue():
             )
 
         logger.info(
-            "Catalogue Engine initialization completed."
+            "[CATALOGUE] Initialization completed."
         )
 
     except Exception:
 
         logger.exception(
-            "Catalogue Engine initialization failed."
+            "[CATALOGUE] Initialization failed."
         )
 
 
 # ============================================================
-# REGISTER ROUTES
+# REGISTER WEBSITE ROUTES
 # ============================================================
 
 def setup_website_api(app):
@@ -839,12 +1038,11 @@ def setup_website_api(app):
     ):
 
         logger.warning(
-            "Website API already registered."
+            "[WEBSITE API] Already registered."
         )
 
         return
 
-    # Add API authentication middleware.
     app.middlewares.append(
         website_auth
     )
@@ -855,25 +1053,25 @@ def setup_website_api(app):
         health
     )
 
-    # MongoDB and catalogue status.
+    # Database and catalogue status.
     app.router.add_get(
         "/api/website/database-status",
         database_status
     )
 
-    # Prepared catalogue.
+    # Catalogue listing and search.
     app.router.add_get(
         "/api/website/catalog",
         catalog
     )
 
-    # Media details.
+    # Movie and Series details.
     app.router.add_get(
         "/api/website/media/{id}",
         media_details
     )
 
-    # Authenticated manual rebuild.
+    # Manual catalogue rebuild.
     app.router.add_post(
         "/api/website/catalog/rebuild",
         rebuild
@@ -881,7 +1079,6 @@ def setup_website_api(app):
 
     app._chitrobari_website_api_registered = True
 
-    # Start background initialization.
     asyncio.get_running_loop().create_task(
         initialize_catalogue()
     )
@@ -895,10 +1092,6 @@ def setup_website_api(app):
     )
 
     logger.info(
-        "MongoDB: SINGLE DATABASE"
-    )
-
-    logger.info(
         "Source: %s",
         COLLECTION_NAME
     )
@@ -908,31 +1101,7 @@ def setup_website_api(app):
     )
 
     logger.info(
-        "Catalogue API: /api/website/catalog"
-    )
-
-    logger.info(
-        "Media API: /api/website/media/{id}"
-    )
-
-    logger.info(
-        "Health API: /api/website/health"
-    )
-
-    logger.info(
-        "Status API: /api/website/database-status"
-    )
-
-    logger.info(
-        "Rebuild API: /api/website/catalog/rebuild"
-    )
-
-    logger.info(
-        "Website API: AUTHENTICATED"
-    )
-
-    logger.info(
-        "Existing Telegram routes: UNCHANGED"
+        "File mappings: CHITROBARI_CATALOG_FILES"
     )
 
     logger.info(
