@@ -21,15 +21,12 @@ import time
 import aiohttp
 from pymongo import UpdateOne
 
-from database.ia_filterdb import db
+from database.ia_filterdb import db, db2
 from info import COLLECTION_NAME, TMDB_API_KEY
 
-
-logger = logging.getLogger(__name__)
-
 SOURCE_COLLECTION = db[str(COLLECTION_NAME)]
-CATALOG_COLLECTION = db["CHITROBARI_CATALOG"]
-FILES_COLLECTION = db["CHITROBARI_CATALOG_FILES"]
+CATALOG_COLLECTION = db2["CHITROBARI_CATALOG"]
+FILES_COLLECTION = db2["CHITROBARI_CATALOG_FILES"]
 
 CATALOG_VERSION = 4
 BATCH_SIZE = 300
