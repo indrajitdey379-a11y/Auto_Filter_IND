@@ -37,7 +37,7 @@ from aiohttp import web
 
 from info import COLLECTION_NAME
 
-from database.ia_filterdb import db, get_file_details
+from database.ia_filterdb import db2, get_file_details
 
 from database.catalog_engine import (
     get_catalogue,
@@ -67,8 +67,8 @@ MAX_SEARCH_LENGTH = 150
 
 CATALOG_REFRESH_INTERVAL = 1800
 
-CATALOG_COLLECTION = db["CHITROBARI_CATALOG"]
-FILES_COLLECTION = db["CHITROBARI_CATALOG_FILES"]
+CATALOG_COLLECTION = db2["CHITROBARI_CATALOG"]
+FILES_COLLECTION = db2["CHITROBARI_CATALOG_FILES"]
 
 _BACKGROUND_TASK = None
 
@@ -835,7 +835,7 @@ async def database_status(request):
 
     try:
 
-        await db.command("ping")
+        await db2.command("ping")
 
         status = await catalogue_status()
 
