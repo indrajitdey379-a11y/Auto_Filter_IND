@@ -1,105 +1,87 @@
 
 """
 CHITROBARI CATALOG ENGINE
-Version: 3.0
+Version: 4.0
 
-SOURCE COLLECTION: IND_BOTZ
-CATALOGUE COLLECTION: CHITROBARI_CATALOG
+Source collection: IND_BOTZ
+Catalogue collection: CHITROBARI_CATALOG
+File mapping collection: CHITROBARI_CATALOG_FILES
 
-Features:
-- Movie and series grouping
-- Video detection
-- Filename cleaning
-- Year extraction
-- Print/source extraction
-- Quality aggregation
-- Series episode aggregation
-- TMDB-ready titles
-- Paginated catalogue search
-- Original MongoDB documents remain unchanged
+TMDB verified grouping.
+Original indexed Telegram documents are never modified.
 """
 
 import asyncio
 import hashlib
 import logging
+import os
 import re
 import time
 
+import aiohttp
 from pymongo import UpdateOne
 
 from database.ia_filterdb import db
-from info import COLLECTION_NAME
+from info import COLLECTION_NAME, TMDB_API_KEY
 
 
 logger = logging.getLogger(__name__)
 
 SOURCE_COLLECTION = db[str(COLLECTION_NAME)]
 CATALOG_COLLECTION = db["CHITROBARI_CATALOG"]
+FILES_COLLECTION = db["CHITROBARI_CATALOG_FILES"]
 
-CATALOG_VERSION = 3
-
+CATALOG_VERSION = 4
+BATCH_SIZE = 300
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 50
-BATCH_SIZE = 500
+BUILD_INTERVAL = 1800
 
 BUILD_LOCK = asyncio.Lock()
-
-_LAST_BUILD = 0
-_BUILD_INTERVAL = 1800
-
 _BUILDING = False
 _BUILD_ERROR = None
+_LAST_BUILD = 0
+
+TMDB_URL = "https://api.themoviedb.org/3"
+TMDB_TIMEOUT = 18
+TMDB_CACHE_TTL = 86400
+
+_tmdb_cache = {}
+_tmdb_semaphore = asyncio.Semaphore(5)
 
 
 # ============================================================
-# VIDEO EXTENSIONS
+# REGEX
 # ============================================================
 
 VIDEO_EXTENSIONS = (
-    ".mkv", ".mp4", ".avi", ".mov",
-    ".m4v", ".webm", ".ts", ".mpeg",
-    ".mpg", ".wmv", ".flv"
+    ".mkv", ".mp4", ".avi", ".mov", ".m4v",
+    ".webm", ".ts", ".mpeg", ".mpg", ".wmv", ".flv"
 )
 
-
-# ============================================================
-# METADATA PATTERNS
-# ============================================================
-
 QUALITY_PATTERN = re.compile(
-    r"\b(?:4320p|2160p|1440p|1080p|720p|576p|480p|360p|4k|8k)\b",
+    r"\b(4320p|2160p|1440p|1080p|720p|576p|480p|360p|4k|8k)\b",
     re.I
 )
 
 SOURCE_PATTERN = re.compile(
-    r"\b(?:"
-    r"WEB[\s._-]*DL|"
-    r"WEB[\s._-]*RIP|"
-    r"BLU[\s._-]*RAY|"
-    r"BD[\s._-]*RIP|"
-    r"HD[\s._-]*RIP|"
-    r"HDTV|"
-    r"DVDRIP|"
-    r"CAMRIP|"
-    r"REMUX|"
-    r"HDRIP"
-    r")\b",
+    r"\b(WEB[\s._-]*DL|WEB[\s._-]*RIP|BLU[\s._-]*RAY|"
+    r"BD[\s._-]*RIP|HD[\s._-]*RIP|HDTV|DVDRIP|CAMRIP|"
+    r"REMUX|HDRIP|HDCAM|HDTS|HALL[\s._-]*PRINT|"
+    r"CAM|TELESYNC|TS)\b",
     re.I
 )
 
 CODEC_PATTERN = re.compile(
-    r"\b(?:X265|X264|H\.?265|H\.?264|HEVC|AVC|AV1)\b",
+    r"\b(X265|X264|H\.?265|H\.?264|HEVC|AVC|AV1)\b",
     re.I
 )
 
 LANGUAGE_PATTERN = re.compile(
-    r"\b(?:"
-    r"HINDI|BENGALI|BANGLA|ENGLISH|"
-    r"TAMIL|TELUGU|MALAYALAM|KANNADA|"
-    r"MARATHI|GUJARATI|PUNJABI|"
-    r"JAPANESE|KOREAN|CHINESE|"
-    r"MULTI[\s._-]*AUDIO|DUAL[\s._-]*AUDIO"
-    r")\b",
+    r"\b(HINDI|BENGALI|BANGLA|ENGLISH|TAMIL|TELUGU|"
+    r"MALAYALAM|KANNADA|MARATHI|GUJARATI|PUNJABI|"
+    r"JAPANESE|KOREAN|CHINESE|MULTI[\s._-]*AUDIO|"
+    r"DUAL[\s._-]*AUDIO)\b",
     re.I
 )
 
@@ -109,80 +91,85 @@ EPISODE_PATTERNS = [
     re.compile(r"\bSeason\s*(\d{1,2})\s*Episode\s*(\d{1,3})\b", re.I),
 ]
 
+PACK_PATTERNS = [
+    re.compile(r"\bS\s*(\d{1,2})(?:\s*(?:COMPLETE|FULL|PACK))?\b", re.I),
+    re.compile(r"\bSeason\s*(\d{1,2})(?:\s*(?:Complete|Full|Pack))?\b", re.I),
+    re.compile(r"\b(?:Complete|Full)\s*Season\s*(\d{1,2})\b", re.I),
+]
+
 
 # ============================================================
-# BASIC CLEANING
+# BASIC HELPERS
 # ============================================================
 
-def clean_filename(value):
-    value = str(value or "")
+def normalize_title(value):
+    value = str(value or "").lower()
+    value = re.sub(r"[^a-z0-9]+", " ", value)
+    return re.sub(r"\s+", " ", value).strip()
 
-    if not value:
-        return ""
+
+def remove_serial_prefix(value):
+    """
+    Supported:
+      0001 Housefull 5
+      0001_Housefull_5
+      0001-Housefull-5
+      0001.Housefull.5
+
+    Does not remove actual title number 1917.
+    """
+
+    value = str(value or "").strip()
 
     value = re.sub(
-        r"[\u200b-\u200f\ufeff]",
+        r"^\s*\d{3,6}[\s._-]+(?=[A-Za-z])",
         "",
         value
     )
 
-    value = re.sub(
-        r"https?://\S+|www\.\S+",
-        " ",
-        value,
-        flags=re.I
-    )
+    return value.strip()
 
-    value = re.sub(
-        r"\b(?:t\.me|telegram\.me)/\S+",
-        " ",
-        value,
-        flags=re.I
-    )
 
-    value = re.sub(
-        r"(?<![A-Za-z0-9])@[A-Za-z0-9_]{2,}",
-        " ",
-        value
-    )
+def clean_filename(value):
+    value = str(value or "").strip()
+
+    if not value:
+        return ""
+
+    value = re.sub(r"[\u200b-\u200f\ufeff]", "", value)
+    value = re.sub(r"https?://\S+|www\.\S+", " ", value, flags=re.I)
+    value = re.sub(r"\b(?:t\.me|telegram\.me)/\S+", " ", value, flags=re.I)
+    value = re.sub(r"(?<![A-Za-z0-9])@[A-Za-z0-9_]{2,}", " ", value)
 
     value = re.sub(r"\[[^\]]{1,150}\]", " ", value)
     value = re.sub(r"\{[^}]{1,150}\}", " ", value)
 
     value = re.sub(
         r"\.(mkv|mp4|avi|mov|m4v|webm|ts|mpeg|mpg|wmv|flv)$",
-        " ",
+        "",
         value,
         flags=re.I
     )
 
-    value = value.replace("_", " ")
-    value = value.replace(".", " ")
+    value = remove_serial_prefix(value)
 
+    value = value.replace("_", " ").replace(".", " ")
     value = re.sub(r"\s+", " ", value)
 
     return value.strip(" -_.()[]{}")
 
 
-# ============================================================
-# VIDEO DETECTION
-# ============================================================
-
 def is_video_file(filename, file_type=None, mime_type=None):
-    filename = str(filename or "").strip().lower()
-    file_type = str(file_type or "").strip().lower()
-    mime_type = str(mime_type or "").strip().lower()
+    filename = str(filename or "").lower()
+    file_type = str(file_type or "").lower()
+    mime_type = str(mime_type or "").lower()
 
-    if file_type == "video":
-        return True
-
-    if mime_type.startswith("video/"):
+    if file_type == "video" or mime_type.startswith("video/"):
         return True
 
     if mime_type in (
         "application/x-matroska",
         "application/matroska",
-        "application/vnd.rn-realmedia",
         "application/x-msvideo",
         "video/mp2t",
     ):
@@ -191,20 +178,12 @@ def is_video_file(filename, file_type=None, mime_type=None):
     if filename.endswith(VIDEO_EXTENSIONS):
         return True
 
-    # save_file() replaces dots with spaces.
-    # Example: Movie.mkv becomes Movie mkv.
-    extension_pattern = (
-        r"(?<![a-z0-9])"
-        r"(?:mkv|mp4|avi|mov|m4v|webm|ts|mpeg|mpg|wmv|flv)"
-        r"(?![a-z0-9])"
-    )
+    return bool(re.search(
+        r"\b(mkv|mp4|avi|mov|m4v|webm|ts|mpeg|mpg|wmv|flv)\b",
+        filename,
+        re.I
+    ))
 
-    return bool(re.search(extension_pattern, filename, re.I))
-
-
-# ============================================================
-# YEAR EXTRACTION
-# ============================================================
 
 def extract_year(value):
     matches = re.findall(
@@ -223,136 +202,70 @@ def extract_year(value):
     return None
 
 
-# ============================================================
-# EPISODE EXTRACTION
-# ============================================================
-
 def extract_episode(value):
-    value = str(value or "")
-
     for pattern in EPISODE_PATTERNS:
-        match = pattern.search(value)
+        match = pattern.search(str(value or ""))
 
         if match:
-            return (
-                int(match.group(1)),
-                int(match.group(2)),
-                match.start()
-            )
+            return int(match.group(1)), int(match.group(2)), match.start()
 
     return None, None, -1
 
 
-# ============================================================
-# TITLE NORMALIZATION
-# ============================================================
-
-def normalize_title(value):
-    value = str(value or "").lower()
-
-    value = re.sub(
-        r"[^a-z0-9]+",
-        " ",
-        value
-    )
-
-    return re.sub(r"\s+", " ", value).strip()
-
-
-# ============================================================
-# TMDB QUERY
-# ============================================================
-
-def make_tmdb_query(title, year=None):
-    title = clean_filename(title)
-
-    title = re.sub(
-        r"\b(?:"
-        r"1080p|720p|480p|2160p|1440p|576p|360p|4320p|4k|8k|"
-        r"web.?dl|web.?rip|blu.?ray|x265|x264|hevc|avc|av1|"
-        r"hdr|10bit|aac|ddp|dts|"
-        r"hindi|bengali|bangla|english|tamil|telugu|"
-        r"malayalam|kannada|multi.?audio|dual.?audio"
-        r")\b",
-        " ",
-        title,
-        flags=re.I
-    )
-
-    title = re.sub(
-        r"\bS\s*\d{1,2}\s*E\s*\d{1,3}\b",
-        " ",
-        title,
-        flags=re.I
-    )
-
-    title = re.sub(r"\s+", " ", title).strip()
-
-    if year:
-        return f"{title} ({year})"
-
-    return title
-
-
-# ============================================================
-# PRINT DISPLAY FORMAT
-# ============================================================
-
-def format_print(sources, qualities):
+def extract_season_pack(value):
     """
-    Convert source metadata into a readable print label.
-
-    Examples:
-        HD-RIP + HD quality -> HD Rip {HD}
-        WEB-DL + HD quality -> WEB-DL {HD}
-        WEB-RIP + SD quality -> WEB-RIP
+    Returns season number for a season pack.
+    An explicit episode pattern takes priority.
     """
 
-    if not sources:
+    text = str(value or "")
+
+    season, episode, index = extract_episode(text)
+
+    if index >= 0:
         return None
 
-    source = sorted(sources)[0].upper()
+    for pattern in PACK_PATTERNS:
+        match = pattern.search(text)
 
-    display_names = {
-        "HD-RIP": "HD Rip",
-        "HDRIP": "HD Rip",
-        "WEB-DL": "WEB-DL",
-        "WEB-RIP": "WEB-RIP",
-        "BLU-RAY": "Blu-ray",
-        "BD-RIP": "BD-Rip",
-        "HDTV": "HDTV",
-        "DVDRIP": "DVDRip",
-        "CAMRIP": "CAMRip",
-        "REMUX": "REMUX",
+        if match:
+            return int(match.group(1))
+
+    return None
+
+
+def extract_metadata(text):
+    quality_match = QUALITY_PATTERN.search(text)
+    source_match = SOURCE_PATTERN.search(text)
+    codec_match = CODEC_PATTERN.search(text)
+    language_match = LANGUAGE_PATTERN.search(text)
+
+    quality = quality_match.group(1).upper() if quality_match else None
+
+    if quality == "4K":
+        quality = "2160P"
+    elif quality == "8K":
+        quality = "4320P"
+
+    source = source_match.group(1).upper() if source_match else None
+
+    if source:
+        source = re.sub(r"[\s._-]+", "-", source).strip("-")
+
+    return {
+        "quality": quality,
+        "source": source,
+        "codec": codec_match.group(1).upper() if codec_match else None,
+        "language": language_match.group(1).upper() if language_match else None,
     }
 
-    normalized_source = re.sub(
-        r"[\s._]+",
-        "-",
-        source
-    )
 
-    display = display_names.get(
-        normalized_source,
-        source.title()
-    )
-
-    is_hd = any(
-        int(re.sub(r"\D", "", quality) or 0) >= 720
-        for quality in qualities
-    )
-
-    if normalized_source in ("HD-RIP", "HDRIP"):
-        is_hd = True
-
-    if is_hd:
-        display += " {HD}"
-
-    return display
+def make_tmdb_query(title):
+    return re.sub(r"\s+", " ", str(title or "")).strip()
 
 
 # ============================================================
-# FILE PARSER
+# MEDIA PARSER
 # ============================================================
 
 def parse_media(filename, file_type=None, mime_type=None):
@@ -369,170 +282,363 @@ def parse_media(filename, file_type=None, mime_type=None):
     if not cleaned:
         return None
 
-    cleaned = re.sub(
-        r"\s+(mkv|mp4|avi|mov|m4v|webm|ts|mpeg|mpg|wmv|flv)$",
-        "",
-        cleaned,
-        flags=re.I
-    ).strip()
-
-    if not cleaned:
-        return None
-
     year = extract_year(cleaned)
 
     season, episode, episode_index = extract_episode(cleaned)
 
-    is_series = episode_index >= 0
+    pack_season = None
 
-    if is_series:
-        title_part = cleaned[:episode_index]
+    if episode_index >= 0:
         media_type = "series"
+        title_part = cleaned[:episode_index]
 
     else:
-        media_type = "movie"
-        metadata_positions = []
+        pack_season = extract_season_pack(cleaned)
 
-        for pattern in (
-            QUALITY_PATTERN,
-            SOURCE_PATTERN,
-            CODEC_PATTERN,
-            LANGUAGE_PATTERN
-        ):
-            match = pattern.search(cleaned)
+        if pack_season is not None:
+            media_type = "series"
+            season = pack_season
+            episode = None
 
-            if match:
-                metadata_positions.append(match.start())
+            pack_match = None
 
-        if year:
-            year_match = re.search(
-                rf"(?<!\d){year}(?!\d)",
-                cleaned
-            )
+            for pattern in PACK_PATTERNS:
+                pack_match = pattern.search(cleaned)
+                if pack_match:
+                    break
 
-            if year_match:
-                metadata_positions.append(year_match.start())
+            title_part = cleaned[:pack_match.start()] if pack_match else cleaned
 
-        metadata_start = (
-            min(metadata_positions)
-            if metadata_positions
-            else len(cleaned)
-        )
+        else:
+            media_type = "movie"
 
-        title_part = cleaned[:metadata_start]
+            positions = []
 
+            for pattern in (
+                QUALITY_PATTERN,
+                SOURCE_PATTERN,
+                CODEC_PATTERN,
+                LANGUAGE_PATTERN,
+            ):
+                match = pattern.search(cleaned)
+                if match:
+                    positions.append(match.start())
+
+            if year:
+                match = re.search(rf"(?<!\d){year}(?!\d)", cleaned)
+                if match:
+                    positions.append(match.start())
+
+            title_part = cleaned[:min(positions)] if positions else cleaned
+
+    # Remove release year only from the title portion.
     title_part = re.sub(
         r"(?<!\d)(19\d{2}|20\d{2})(?!\d)",
         " ",
         title_part
     )
 
-    title = re.sub(
-        r"[\s._\-()[\]]+",
-        " ",
-        title_part
-    ).strip()
-
+    title = re.sub(r"[\s._\-()[\]]+", " ", title_part)
     title = re.sub(r"\s+", " ", title).strip()
 
     if not title:
         return None
 
-    quality_match = QUALITY_PATTERN.search(cleaned)
-    source_match = SOURCE_PATTERN.search(cleaned)
-    codec_match = CODEC_PATTERN.search(cleaned)
-    language_match = LANGUAGE_PATTERN.search(cleaned)
-
-    quality = (
-        quality_match.group(0).upper()
-        if quality_match else None
-    )
-
-    if quality == "4K":
-        quality = "2160P"
-
-    if quality == "8K":
-        quality = "4320P"
-
-    source = (
-        source_match.group(0).upper()
-        if source_match else None
-    )
-
-    codec = (
-        codec_match.group(0).upper()
-        if codec_match else None
-    )
-
-    language = (
-        language_match.group(0).upper()
-        if language_match else None
-    )
+    metadata = extract_metadata(cleaned)
 
     return {
         "title": title,
         "normalized_title": normalize_title(title),
-        "tmdb_query": make_tmdb_query(title, year),
-
+        "tmdb_query": make_tmdb_query(title),
         "type": media_type,
         "year": year,
-
         "season": season,
         "episode": episode,
-
-        "quality": quality,
-        "source": source,
-        "codec": codec,
-        "language": language
+        "is_combined_pack": (
+            media_type == "series"
+            and season is not None
+            and episode is None
+        ),
+        **metadata,
     }
 
 
 # ============================================================
-# GROUP IDENTIFIER
+# TMDB MATCHING
+# ============================================================
+
+def _cache_get(key):
+    item = _tmdb_cache.get(key)
+
+    if not item:
+        return None
+
+    value, saved_at = item
+
+    if time.time() - saved_at > TMDB_CACHE_TTL:
+        _tmdb_cache.pop(key, None)
+        return None
+
+    return value
+
+
+def _cache_set(key, value):
+    _tmdb_cache[key] = (value, time.time())
+
+
+def _similarity(a, b):
+    """
+    Conservative title comparison without extra dependencies.
+    """
+
+    a = normalize_title(a)
+    b = normalize_title(b)
+
+    if not a or not b:
+        return 0
+
+    if a == b:
+        return 100
+
+    at = set(a.split())
+    bt = set(b.split())
+
+    if not at or not bt:
+        return 0
+
+    overlap = len(at & bt) / max(len(at), len(bt))
+
+    if a in b or b in a:
+        overlap = max(overlap, 0.90)
+
+    return round(overlap * 100, 2)
+
+
+async def tmdb_search(parsed, session):
+    api_key = str(TMDB_API_KEY or "").strip()
+
+    if not api_key:
+        raise RuntimeError(
+            "TMDB_API_KEY is missing. Catalogue build stopped safely."
+        )
+
+    media_type = parsed["type"]
+    query = parsed["tmdb_query"]
+    year = parsed.get("year")
+
+    cache_key = (
+        media_type,
+        normalize_title(query),
+        year
+    )
+
+    cached = _cache_get(cache_key)
+
+    if cached is not None:
+        return cached
+
+    endpoint = "search/movie" if media_type == "movie" else "search/tv"
+
+    params = {
+        "api_key": api_key,
+        "query": query,
+        "include_adult": "false",
+        "page": 1,
+    }
+
+    if year and media_type == "movie":
+        params["year"] = year
+
+    if year and media_type == "series":
+        params["first_air_date_year"] = year
+
+    async with _tmdb_semaphore:
+        async with session.get(
+            f"{TMDB_URL}/{endpoint}",
+            params=params,
+        ) as response:
+
+            if response.status != 200:
+                raise RuntimeError(
+                    f"TMDB HTTP error: {response.status}"
+                )
+
+            payload = await response.json()
+
+    results = payload.get("results", [])
+
+    if not results:
+        _cache_set(cache_key, False)
+        return None
+
+    best = None
+    best_score = 0
+
+    for item in results:
+        official_title = (
+            item.get("title")
+            if media_type == "movie"
+            else item.get("name")
+        )
+
+        if not official_title:
+            continue
+
+        score = _similarity(query, official_title)
+
+        result_date = (
+            item.get("release_date")
+            if media_type == "movie"
+            else item.get("first_air_date")
+        )
+
+        result_year = None
+
+        if result_date and len(result_date) >= 4:
+            try:
+                result_year = int(result_date[:4])
+            except ValueError:
+                pass
+
+        if year and result_year:
+            if abs(year - result_year) > 1:
+                score -= 25
+            elif year == result_year:
+                score += 5
+
+        if score > best_score:
+            best_score = score
+            best = item
+
+    # Do not blindly accept an unrelated TMDB result.
+    if not best or best_score < 80:
+        _cache_set(cache_key, False)
+        logger.warning(
+            "[TMDB] No reliable match: %s | score=%s",
+            query,
+            best_score
+        )
+        return None
+
+    official_title = (
+        best.get("title")
+        if media_type == "movie"
+        else best.get("name")
+    )
+
+    result_date = (
+        best.get("release_date")
+        if media_type == "movie"
+        else best.get("first_air_date")
+    )
+
+    result_year = None
+
+    if result_date and len(result_date) >= 4:
+        try:
+            result_year = int(result_date[:4])
+        except ValueError:
+            pass
+
+    matched = {
+        "tmdb_id": int(best["id"]),
+        "title": official_title,
+        "year": result_year,
+        "overview": best.get("overview", ""),
+        "poster_path": best.get("poster_path"),
+        "backdrop_path": best.get("backdrop_path"),
+        "vote_average": best.get("vote_average"),
+    }
+
+    _cache_set(cache_key, matched)
+
+    logger.info(
+        "[TMDB MATCH] %s | %s | ID=%s | score=%s",
+        official_title,
+        result_year,
+        matched["tmdb_id"],
+        best_score
+    )
+
+    return matched
+
+
+# ============================================================
+# GROUP ID
 # ============================================================
 
 def make_group_id(parsed):
-    key = (
-        parsed["type"]
-        + "|"
-        + parsed["normalized_title"]
-    )
+    tmdb_id = parsed.get("tmdb_id")
+
+    if not tmdb_id:
+        raise ValueError("TMDB ID is required for grouping.")
+
+    key = f'{parsed["type"]}|{tmdb_id}'
 
     if parsed["type"] == "movie":
-        key += "|" + str(parsed["year"] or "unknown")
+        key += f'|{parsed.get("year") or "unknown"}'
 
-    return hashlib.sha1(
-        key.encode("utf-8")
-    ).hexdigest()
+    return hashlib.sha1(key.encode("utf-8")).hexdigest()
 
 
 # ============================================================
-# BUILD CATALOGUE
+# DISPLAY LABEL
+# ============================================================
+
+def format_print(sources, qualities):
+    if not sources:
+        return None
+
+    names = {
+        "WEB-DL": "WEB-DL",
+        "WEB-RIP": "WEB-RIP",
+        "HD-RIP": "HD Rip",
+        "HDRIP": "HD Rip",
+        "BLU-RAY": "Blu-ray",
+        "BD-RIP": "BD-Rip",
+        "HALL-PRINT": "Hall Print",
+        "HDCAM": "HDCAM",
+        "HDTS": "HDTS",
+        "CAM": "CAM",
+        "REMUX": "REMUX",
+    }
+
+    source = sorted(sources)[0].upper()
+    display = names.get(source, source.title())
+
+    if any(
+        int(re.sub(r"\D", "", q) or 0) >= 720
+        for q in qualities
+    ):
+        display += " {HD}"
+
+    return display
+
+
+# ============================================================
+# CATALOGUE BUILDER
 # ============================================================
 
 async def rebuild_catalogue(force=False):
-    global _LAST_BUILD
-    global _BUILDING
-    global _BUILD_ERROR
+    global _BUILDING, _BUILD_ERROR, _LAST_BUILD
 
     if BUILD_LOCK.locked():
         return {
             "success": False,
             "building": True,
-            "message": "Catalogue build is already running."
+            "message": "Catalogue build already running."
         }
 
     async with BUILD_LOCK:
-
         if (
             not force
             and _LAST_BUILD
-            and time.time() - _LAST_BUILD < _BUILD_INTERVAL
+            and time.time() - _LAST_BUILD < BUILD_INTERVAL
         ):
             return {
                 "success": True,
                 "skipped": True,
-                "message": "Catalogue is already fresh."
+                "message": "Catalogue is fresh."
             }
 
         _BUILDING = True
@@ -540,214 +646,283 @@ async def rebuild_catalogue(force=False):
 
         started = time.time()
 
-        groups = {}
-
         scanned = 0
-        skipped = 0
         detected = 0
+        unmatched = 0
+        skipped = 0
+
+        groups = {}
+        file_operations = []
+
+        logger.info("========== CHITROBARI CATALOGUE BUILD STARTED ==========")
 
         try:
-            cursor = SOURCE_COLLECTION.find(
-                {},
-                {
-                    "_id": 1,
-                    "file_name": 1,
-                    "file_size": 1,
-                    "file_type": 1,
-                    "mime_type": 1,
-                    "cover": 1
-                }
-            ).batch_size(BATCH_SIZE)
+            timeout = aiohttp.ClientTimeout(total=TMDB_TIMEOUT)
 
-            async for document in cursor:
-                scanned += 1
+            async with aiohttp.ClientSession(timeout=timeout) as session:
 
-                filename = document.get("file_name", "")
+                cursor = SOURCE_COLLECTION.find(
+                    {},
+                    {
+                        "_id": 1,
+                        "file_id": 1,
+                        "file_name": 1,
+                        "file_size": 1,
+                        "file_type": 1,
+                        "mime_type": 1,
+                        "cover": 1,
+                    }
+                ).batch_size(BATCH_SIZE)
 
-                parsed = parse_media(
-                    filename,
-                    document.get("file_type"),
-                    document.get("mime_type")
-                )
+                async for document in cursor:
+                    scanned += 1
 
-                if not parsed:
-                    skipped += 1
-                    continue
+                    filename = document.get("file_name", "")
 
-                detected += 1
+                    parsed = parse_media(
+                        filename,
+                        document.get("file_type"),
+                        document.get("mime_type"),
+                    )
 
-                group_id = make_group_id(parsed)
+                    if not parsed:
+                        skipped += 1
+                        continue
 
-                group = groups.get(group_id)
+                    detected += 1
 
-                if group is None:
-                    group = {
-                        "_id": group_id,
+                    logger.info(
+                        "[SCAN] %s | parsed=%s | type=%s",
+                        filename,
+                        parsed["title"],
+                        parsed["type"]
+                    )
 
-                        "title": parsed["title"],
-                        "normalized_title": parsed["normalized_title"],
-                        "tmdb_query": parsed["tmdb_query"],
+                    try:
+                        tmdb = await tmdb_search(parsed, session)
 
-                        "type": parsed["type"],
-                        "year": parsed["year"],
+                    except Exception:
+                        logger.exception(
+                            "[TMDB ERROR] %s",
+                            parsed["tmdb_query"]
+                        )
+                        raise
 
-                        "qualities": set(),
-                        "languages": set(),
-                        "sources": set(),
-                        "codecs": set(),
+                    if not tmdb:
+                        unmatched += 1
+                        logger.warning(
+                            "[SKIP] No reliable TMDB match: %s",
+                            filename
+                        )
+                        continue
 
-                        "seasons": set(),
-                        "episodes": set(),
+                    parsed.update(tmdb)
 
-                        "file_count": 0,
-                        "total_size": 0,
+                    group_id = make_group_id(parsed)
 
-                        "has_cover": False,
+                    group = groups.setdefault(
+                        group_id,
+                        {
+                            "_id": group_id,
+                            "tmdb_id": tmdb["tmdb_id"],
+                            "title": tmdb["title"],
+                            "type": parsed["type"],
+                            "year": tmdb.get("year"),
+                            "qualities": set(),
+                            "sources": set(),
+                            "languages": set(),
+                            "codecs": set(),
+                            "seasons": set(),
+                            "episodes": set(),
+                            "season_packs": [],
+                            "file_count": 0,
+                            "total_size": 0,
+                            "files": [],
+                            "poster_path": tmdb.get("poster_path"),
+                            "backdrop_path": tmdb.get("backdrop_path"),
+                            "overview": tmdb.get("overview", ""),
+                        }
+                    )
 
-                        "sample_file_id": str(
-                            document.get("_id", "")
-                        ),
+                    group["file_count"] += 1
+                    group["total_size"] += int(document.get("file_size", 0) or 0)
 
-                        "original_file_name": filename,
+                    for key in ("quality", "source", "language", "codec"):
+                        if parsed.get(key):
+                            target = {
+                                "quality": "qualities",
+                                "source": "sources",
+                                "language": "languages",
+                                "codec": "codecs",
+                            }[key]
+                            group[target].add(parsed[key])
 
-                        "catalog_version": CATALOG_VERSION
+                    if parsed.get("season") is not None:
+                        group["seasons"].add(parsed["season"])
+
+                    if parsed["episode"] is not None:
+                        group["episodes"].add(
+                            (parsed["season"], parsed["episode"])
+                        )
+
+                    file_id = str(
+                        document.get("file_id")
+                        or document.get("_id")
+                        or ""
+                    )
+
+                    file_record = {
+                        "file_id": file_id,
+                        "file_name": filename,
+                        "file_size": int(document.get("file_size", 0) or 0),
+                        "quality": parsed.get("quality"),
+                        "source": parsed.get("source"),
+                        "language": parsed.get("language"),
+                        "codec": parsed.get("codec"),
+                        "season": parsed.get("season"),
+                        "episode": parsed.get("episode"),
+                        "is_combined_pack": parsed["is_combined_pack"],
                     }
 
-                    groups[group_id] = group
+                    group["files"].append(file_record)
 
-                group["file_count"] += 1
+                    if parsed["is_combined_pack"]:
+                        group["season_packs"].append(file_record)
 
-                group["total_size"] += int(
-                    document.get("file_size", 0) or 0
-                )
-
-                if parsed["quality"]:
-                    group["qualities"].add(parsed["quality"])
-
-                if parsed["language"]:
-                    group["languages"].add(parsed["language"])
-
-                if parsed["source"]:
-                    group["sources"].add(parsed["source"])
-
-                if parsed["codec"]:
-                    group["codecs"].add(parsed["codec"])
-
-                if parsed["season"] is not None:
-                    group["seasons"].add(parsed["season"])
-
-                if (
-                    parsed["season"] is not None
-                    and parsed["episode"] is not None
-                ):
-                    group["episodes"].add(
-                        (
-                            parsed["season"],
-                            parsed["episode"]
+                    file_operations.append(
+                        UpdateOne(
+                            {
+                                "_id": hashlib.sha1(
+                                    f'{group_id}|{file_id}'.encode()
+                                ).hexdigest()
+                            },
+                            {
+                                "$set": {
+                                    "group_id": group_id,
+                                    "tmdb_id": tmdb["tmdb_id"],
+                                    "type": parsed["type"],
+                                    **file_record,
+                                    "generation": None,
+                                }
+                            },
+                            upsert=True
                         )
                     )
 
-                if document.get("cover"):
-                    group["has_cover"] = True
+                    if len(file_operations) >= BATCH_SIZE:
+                        await FILES_COLLECTION.bulk_write(
+                            file_operations,
+                            ordered=False
+                        )
+                        file_operations.clear()
 
-            # Never erase a valid existing catalogue if
-            # this parser detects zero groups.
-            if scanned > 0 and not groups:
+                    logger.info(
+                        "[GROUP] %s | TMDB=%s | file=%s",
+                        tmdb["title"],
+                        tmdb["tmdb_id"],
+                        filename
+                    )
+
+            # Do not replace a working catalogue if all matches failed.
+            if detected > 0 and not groups:
                 raise RuntimeError(
-                    "No video files were detected. "
-                    "Existing catalogue was not replaced. "
-                    "Check file_type, mime_type and file_name."
+                    "No reliable TMDB matches found. "
+                    "Existing catalogue was preserved."
+                )
+
+            if scanned == 0:
+                raise RuntimeError(
+                    "Source collection is empty. Existing catalogue preserved."
                 )
 
             generation = hashlib.sha1(
                 str(time.time()).encode()
             ).hexdigest()
 
+            # Finish file mappings with this generation.
+            if file_operations:
+                for operation in file_operations:
+                    operation._doc["$set"]["generation"] = generation
+
+                await FILES_COLLECTION.bulk_write(
+                    file_operations,
+                    ordered=False
+                )
+
+            # Update all mapping documents created in this build.
+            await FILES_COLLECTION.update_many(
+                {"generation": None},
+                {"$set": {"generation": generation}}
+            )
+
             operations = []
 
             for group in groups.values():
-
                 qualities = sorted(
                     group["qualities"],
-                    key=lambda value: int(
-                        re.sub(r"\D", "", value) or 0
-                    ),
+                    key=lambda value: int(re.sub(r"\D", "", value) or 0),
                     reverse=True
                 )
 
-                languages = sorted(group["languages"])
                 seasons = sorted(group["seasons"])
                 episodes = sorted(group["episodes"])
 
-                # User-facing episode list:
-                # 01, 02, 03
-                episode_numbers = sorted({
-                    episode_number
-                    for season_number, episode_number in episodes
-                })
-
-                episode_labels = [
-                    f"{number:02d}"
-                    for number in episode_numbers
-                ]
-
-                print_label = format_print(
-                    group["sources"],
-                    qualities
-                )
-
-                catalogue_document = {
+                document = {
                     "_id": group["_id"],
-
+                    "tmdb_id": group["tmdb_id"],
                     "title": group["title"],
-                    "normalized_title": group["normalized_title"],
-                    "tmdb_query": group["tmdb_query"],
-
                     "type": group["type"],
                     "year": group["year"],
-
+                    "overview": group["overview"],
+                    "poster_path": group["poster_path"],
+                    "backdrop_path": group["backdrop_path"],
                     "qualities": qualities,
                     "quality": " / ".join(qualities) or None,
-
                     "sources": sorted(group["sources"]),
-                    "print": print_label,
-
-                    "languages": languages,
-                    "language": " / ".join(languages) or None,
-
+                    "print": format_print(group["sources"], qualities),
+                    "languages": sorted(group["languages"]),
                     "codecs": sorted(group["codecs"]),
-
                     "seasons": seasons,
                     "total_seasons": len(seasons),
-
-                    "episodes": episode_labels,
+                    "episodes": [
+                        {
+                            "season": season,
+                            "episode": episode
+                        }
+                        for season, episode in episodes
+                    ],
                     "total_episodes": len(episodes),
-
+                    "season_pack_count": len(group["season_packs"]),
                     "file_count": group["file_count"],
                     "total_size": group["total_size"],
-
-                    "has_cover": group["has_cover"],
-
-                    "sample_file_id": group["sample_file_id"],
-                    "original_file_name": group["original_file_name"],
-
-                    "search_text": (
-                        group["normalized_title"]
-                        + " "
-                        + normalize_title(group["tmdb_query"])
+                    "sample_file_id": (
+                        group["files"][0]["file_id"]
+                        if group["files"] else None
                     ),
-
+                    "search_text": normalize_title(
+                        group["title"] + " " + str(group["year"] or "")
+                    ),
                     "generation": generation,
                     "catalog_version": CATALOG_VERSION,
-                    "updated_at": time.time()
+                    "updated_at": time.time(),
                 }
 
                 operations.append(
                     UpdateOne(
                         {"_id": group["_id"]},
-                        {"$set": catalogue_document},
+                        {"$set": document},
                         upsert=True
                     )
+                )
+
+                logger.info(
+                    "[SAVE] %s | TMDB=%s | files=%s | seasons=%s | episodes=%s | packs=%s",
+                    group["title"],
+                    group["tmdb_id"],
+                    group["file_count"],
+                    len(seasons),
+                    len(episodes),
+                    len(group["season_packs"])
                 )
 
                 if len(operations) >= BATCH_SIZE:
@@ -755,7 +930,6 @@ async def rebuild_catalogue(force=False):
                         operations,
                         ordered=False
                     )
-
                     operations.clear()
 
             if operations:
@@ -764,32 +938,35 @@ async def rebuild_catalogue(force=False):
                     ordered=False
                 )
 
-            # Remove stale catalogue records only after
-            # successful processing and writes.
-            await CATALOG_COLLECTION.delete_many({
-                "generation": {"$ne": generation}
-            })
+            await CATALOG_COLLECTION.delete_many(
+                {"generation": {"$ne": generation}}
+            )
 
-            await CATALOG_COLLECTION.create_index(
-                [("type", 1), ("normalized_title", 1)]
+            await FILES_COLLECTION.delete_many(
+                {"generation": {"$ne": generation}}
             )
 
             await CATALOG_COLLECTION.create_index(
-                [("normalized_title", 1)]
+                [("type", 1), ("tmdb_id", 1)]
             )
-
             await CATALOG_COLLECTION.create_index(
                 [("search_text", 1)]
+            )
+            await FILES_COLLECTION.create_index(
+                [("group_id", 1), ("season", 1), ("episode", 1)]
             )
 
             _LAST_BUILD = time.time()
 
             elapsed = round(time.time() - started, 2)
 
+            logger.info("========== CATALOGUE BUILD FINISHED ==========")
             logger.info(
-                "Catalogue built: scanned=%s detected=%s groups=%s skipped=%s time=%ss",
+                "[SUMMARY] scanned=%s detected=%s matched=%s unmatched=%s groups=%s skipped=%s time=%ss",
                 scanned,
                 detected,
+                detected - unmatched,
+                unmatched,
                 len(groups),
                 skipped,
                 elapsed
@@ -799,19 +976,19 @@ async def rebuild_catalogue(force=False):
                 "success": True,
                 "scanned": scanned,
                 "detected": detected,
+                "matched": detected - unmatched,
+                "unmatched": unmatched,
                 "groups": len(groups),
                 "skipped": skipped,
-                "time_seconds": elapsed
+                "time_seconds": elapsed,
             }
 
         except Exception as error:
             _BUILD_ERROR = str(error)
-
-            logger.exception("Catalogue rebuild failed.")
-
+            logger.exception("[CATALOGUE BUILD FAILED]")
             return {
                 "success": False,
-                "error": str(error)
+                "error": str(error),
             }
 
         finally:
@@ -829,7 +1006,6 @@ async def get_catalogue(
     limit=DEFAULT_LIMIT
 ):
     query = str(query or "").strip()[:150]
-
     page = max(1, int(page or 1))
     limit = max(1, min(int(limit or DEFAULT_LIMIT), MAX_LIMIT))
 
@@ -839,44 +1015,20 @@ async def get_catalogue(
         filters["type"] = media_type
 
     if query:
-        normalized_query = normalize_title(query)
+        normalized = normalize_title(query)
 
-        if normalized_query:
+        if normalized:
             filters["search_text"] = {
-                "$regex": re.escape(normalized_query),
-                "$options": "i"
+                "$regex": re.escape(normalized),
+                "$options": "i",
             }
 
     total = await CATALOG_COLLECTION.count_documents(filters)
 
-    total_pages = (
-        (total + limit - 1) // limit
-        if total else 0
-    )
+    total_pages = (total + limit - 1) // limit if total else 0
 
     cursor = (
-        CATALOG_COLLECTION.find(
-            filters,
-            {
-                "_id": 1,
-                "sample_file_id": 1,
-                "title": 1,
-                "tmdb_query": 1,
-                "type": 1,
-                "year": 1,
-                "print": 1,
-                "quality": 1,
-                "qualities": 1,
-                "language": 1,
-                "languages": 1,
-                "episodes": 1,
-                "has_cover": 1,
-                "total_seasons": 1,
-                "total_episodes": 1,
-                "file_count": 1,
-                "total_size": 1
-            }
-        )
+        CATALOG_COLLECTION.find(filters)
         .sort("title", 1)
         .skip((page - 1) * limit)
         .limit(limit)
@@ -884,76 +1036,54 @@ async def get_catalogue(
 
     items = []
 
-    async for document in cursor:
-        source_id = document.get("sample_file_id")
-
-        if not source_id:
-            continue
-
+    async for doc in cursor:
         items.append({
-            "id": str(source_id),
-            "catalogId": str(document["_id"]),
-
-            "title": document.get("title", ""),
-
-            "tmdbQuery": document.get(
-                "tmdb_query",
-                document.get("title", "")
-            ),
-
-            "type": document.get("type", "movie"),
-            "year": document.get("year"),
-
-            "print": document.get("print"),
-
-            "quality": document.get("quality"),
-            "qualities": document.get("qualities", []),
-
-            "episodes": document.get("episodes", []),
-
-            "language": document.get("language"),
-            "languages": document.get("languages", []),
-
-            "hasCover": bool(document.get("has_cover")),
-
-            "totalSeasons": document.get("total_seasons", 0),
-            "totalEpisodes": document.get("total_episodes", 0),
-
-            "fileCount": document.get("file_count", 0),
-            "fileSize": document.get("total_size", 0)
+            "id": str(doc.get("sample_file_id") or ""),
+            "catalogId": str(doc["_id"]),
+            "tmdbId": doc.get("tmdb_id"),
+            "title": doc.get("title", ""),
+            "type": doc.get("type", "movie"),
+            "year": doc.get("year"),
+            "overview": doc.get("overview", ""),
+            "posterPath": doc.get("poster_path"),
+            "backdropPath": doc.get("backdrop_path"),
+            "quality": doc.get("quality"),
+            "qualities": doc.get("qualities", []),
+            "sources": doc.get("sources", []),
+            "print": doc.get("print"),
+            "languages": doc.get("languages", []),
+            "seasons": doc.get("seasons", []),
+            "totalSeasons": doc.get("total_seasons", 0),
+            "totalEpisodes": doc.get("total_episodes", 0),
+            "seasonPackCount": doc.get("season_pack_count", 0),
+            "fileCount": doc.get("file_count", 0),
+            "fileSize": doc.get("total_size", 0),
         })
 
-    movie_count = await CATALOG_COLLECTION.count_documents({
-        "type": "movie"
-    })
-
-    series_count = await CATALOG_COLLECTION.count_documents({
-        "type": "series"
-    })
+    movie_count = await CATALOG_COLLECTION.count_documents({"type": "movie"})
+    series_count = await CATALOG_COLLECTION.count_documents({"type": "series"})
 
     return {
         "items": items,
         "query": query,
-
         "pagination": {
             "page": page,
             "limit": limit,
             "total": total,
             "totalPages": total_pages,
             "hasNextPage": page < total_pages,
-            "hasPreviousPage": page > 1 and total > 0
+            "hasPreviousPage": page > 1 and total > 0,
         },
-
         "summary": {
             "total": movie_count + series_count,
             "movies": movie_count,
-            "series": series_count
-        }
+            "series": series_count,
+        },
     }
 
 
 # ============================================================
-# CATALOGUE STATUS
+# STATUS
 # ============================================================
 
 async def catalogue_status():
@@ -964,22 +1094,26 @@ async def catalogue_status():
         "building": _BUILDING,
         "error": _BUILD_ERROR,
         "last_build": _LAST_BUILD,
-        "total_groups": count
+        "total_groups": count,
     }
 
 
 # ============================================================
-# BACKGROUND STARTUP
-# ============================================================
-
-# ============================================================
-# BACKGROUND STARTUP
+# STARTUP
 # ============================================================
 
 async def start_catalogue_engine():
     try:
         await CATALOG_COLLECTION.create_index(
-            [("type", 1), ("normalized_title", 1)]
+            [("type", 1), ("tmdb_id", 1)]
+        )
+
+        await CATALOG_COLLECTION.create_index(
+            [("search_text", 1)]
+        )
+
+        await FILES_COLLECTION.create_index(
+            [("group_id", 1), ("season", 1), ("episode", 1)]
         )
 
         count = await CATALOG_COLLECTION.count_documents({})
@@ -988,20 +1122,10 @@ async def start_catalogue_engine():
             "catalog_version": {"$ne": CATALOG_VERSION}
         })
 
-        if count == 0:
+        if count == 0 or outdated:
             logger.info(
-                "Catalogue is empty. Starting initial full build."
-            )
-
-            asyncio.create_task(
-                rebuild_catalogue(force=True)
-            )
-
-        elif outdated > 0:
-            logger.warning(
-                "Old catalogue version detected: %s outdated groups. "
-                "Starting one-time migration rebuild. "
-                "Existing catalogue will remain available until rebuild completes.",
+                "[STARTUP] Catalogue rebuild required. count=%s outdated=%s",
+                count,
                 outdated
             )
 
@@ -1011,12 +1135,11 @@ async def start_catalogue_engine():
 
         else:
             logger.info(
-                "Catalogue is up to date: %s groups. "
-                "No startup rebuild required.",
+                "[STARTUP] Catalogue ready. groups=%s",
                 count
             )
 
     except Exception:
         logger.exception(
-            "Catalogue startup initialization failed."
+            "[STARTUP] Catalogue engine initialization failed."
         )
