@@ -34,6 +34,10 @@ async def root_route_handler(request):
     return web.json_response("dreamxbotz")
 
 
+# ============================================================
+# EXISTING WATCH PAGE
+# ============================================================
+
 @routes.get(r"/watch/{path:\S+}", allow_head=True)
 async def watch_handler(request: web.Request):
     try:
@@ -47,15 +51,16 @@ async def watch_handler(request: web.Request):
         if match:
             secure_hash = match.group(1)
             id = int(match.group(2))
-
         else:
-            id = int(
-                re.search(
-                    r"(\d+)(?:/\S+)?",
-                    path
-                ).group(1)
+            id_match = re.search(
+                r"(\d+)(?:/\S+)?",
+                path
             )
 
+            if not id_match:
+                raise web.HTTPNotFound(text="Not found")
+
+            id = int(id_match.group(1))
             secure_hash = request.rel_url.query.get("hash")
 
         return web.Response(
@@ -77,9 +82,13 @@ async def watch_handler(request: web.Request):
         pass
 
     except Exception as e:
-        logger.critical(e.with_traceback(None))
+        logger.exception("Watch page error")
         raise web.HTTPInternalServerError(text=str(e))
 
+
+# ============================================================
+# EXISTING DOWNLOAD PAGE
+# ============================================================
 
 @routes.get(r"/download/{path:\S+}", allow_head=True)
 async def download_page_handler(request: web.Request):
@@ -95,7 +104,6 @@ async def download_page_handler(request: web.Request):
             raise web.HTTPNotFound(text="Not found")
 
         id = int(id_match.group(1))
-
         secure_hash = request.rel_url.query.get("hash")
 
         return web.Response(
@@ -114,7 +122,7 @@ async def download_page_handler(request: web.Request):
         raise web.HTTPNotFound(text=e.message)
 
     except Exception as e:
-        logger.critical(e.with_traceback(None))
+        logger.exception("Download page error")
         raise web.HTTPInternalServerError(text=str(e))
 
 
@@ -128,9 +136,10 @@ async def download_page_handler(request: web.Request):
 )
 async def temporary_stream_handler(request: web.Request):
     """
-    Temporary links created by the ChitroBari website.
+    Website temporary URL:
+    /temp/{token}
 
-    Token -> MongoDB record -> LOG_CHANNEL message.
+    Token -> MongoDB -> LOG_CHANNEL message
     """
 
     token = request.match_info.get("token", "")
@@ -176,7 +185,7 @@ async def temporary_stream_handler(request: web.Request):
     except FIleNotFound as e:
         raise web.HTTPNotFound(text=e.message)
 
-    except Exception as e:
+    except Exception:
         logger.exception(
             "Temporary media streaming failed."
         )
@@ -187,7 +196,7 @@ async def temporary_stream_handler(request: web.Request):
 
 
 # ============================================================
-# EXISTING STREAM ROUTE
+# EXISTING GENERAL STREAM ROUTE
 # ============================================================
 
 @routes.get(r"/{path:\S+}", allow_head=True)
@@ -203,7 +212,6 @@ async def stream_handler(request: web.Request):
         if match:
             secure_hash = match.group(1)
             id = int(match.group(2))
-
         else:
             id_match = re.search(
                 r"(\d+)(?:/\S+)?",
@@ -211,12 +219,9 @@ async def stream_handler(request: web.Request):
             )
 
             if not id_match:
-                raise web.HTTPNotFound(
-                    text="Not found"
-                )
+                raise web.HTTPNotFound(text="Not found")
 
             id = int(id_match.group(1))
-
             secure_hash = request.rel_url.query.get("hash")
 
         return await media_streamer(
@@ -242,7 +247,7 @@ async def stream_handler(request: web.Request):
         pass
 
     except Exception as e:
-        logger.critical(e.with_traceback(None))
+        logger.exception("General stream route error")
         raise web.HTTPInternalServerError(text=str(e))
 
 
@@ -266,6 +271,11 @@ async def media_streamer(
 ):
     range_header = request.headers.get("Range", 0)
 
+    if not work_loads:
+        raise web.HTTPServiceUnavailable(
+            text="No streaming client is available."
+        )
+
     index = min(
         work_loads,
         key=work_loads.get
@@ -280,6 +290,8 @@ async def media_streamer(
             request.remote
         )
 
+    # Existing links use BIN_CHANNEL.
+    # Temporary links use LOG_CHANNEL.
     source_chat_id = (
         int(chat_id)
         if chat_id is not None
@@ -293,7 +305,6 @@ async def media_streamer(
 
     if cache_key in class_cache:
         tg_connect = class_cache[cache_key]
-
     else:
         tg_connect = ByteStreamer(
             faster_client,
@@ -304,27 +315,38 @@ async def media_streamer(
 
     file_id = await tg_connect.get_file_properties(id)
 
-    if file_id.unique_id[:6] != secure_hash:
-        logger.debug(
-            "Invalid hash for message ID %s",
-            id
+    if not secure_hash or file_id.unique_id[:6] != secure_hash:
+        logger.warning(
+            "Invalid hash for message ID %s in channel %s",
+            id,
+            source_chat_id
         )
         raise InvalidHash
 
     file_size = file_id.file_size
 
     if range_header:
-        from_bytes, until_bytes = (
-            range_header.replace("bytes=", "").split("-")
-        )
+        try:
+            from_bytes, until_bytes = (
+                range_header.replace("bytes=", "").split("-")
+            )
 
-        from_bytes = int(from_bytes)
+            from_bytes = int(from_bytes)
 
-        until_bytes = (
-            int(until_bytes)
-            if until_bytes
-            else file_size - 1
-        )
+            until_bytes = (
+                int(until_bytes)
+                if until_bytes
+                else file_size - 1
+            )
+
+        except (ValueError, TypeError):
+            return web.Response(
+                status=416,
+                body="416: Invalid Range",
+                headers={
+                    "Content-Range": f"bytes */{file_size}"
+                }
+            )
 
     else:
         from_bytes = request.http_range.start or 0
@@ -386,14 +408,12 @@ async def media_streamer(
     file_name = file_id.file_name
 
     if mime_type:
-
         if not file_name:
             try:
                 file_name = (
                     f"{secrets.token_hex(2)}."
                     f"{mime_type.split('/')[1]}"
                 )
-
             except (
                 IndexError,
                 AttributeError
@@ -403,13 +423,11 @@ async def media_streamer(
                 )
 
     else:
-
         if file_name:
             mime_type = (
                 mimetypes.guess_type(file_name)[0]
                 or "application/octet-stream"
             )
-
         else:
             mime_type = "application/octet-stream"
             file_name = (
