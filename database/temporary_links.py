@@ -7,8 +7,11 @@ from datetime import datetime, timedelta, timezone
 from info import LOG_CHANNEL, URL
 from database.ia_filterdb import db2, get_file_details
 from dreamxbotz.Bot import dreamxbotz
-from dreamxbotz.util.file_properties import get_hash, get_name
-
+from dreamxbotz.util.file_properties import (
+    get_hash,
+    get_name,
+    get_media_file_size,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -22,9 +25,7 @@ _cleanup_task = None
 
 
 async def ensure_temp_link_indexes():
-    """
-    Create indexes for temporary link records.
-    """
+    """Create MongoDB indexes for temporary links."""
 
     await TEMP_COLLECTION.create_index(
         "token",
@@ -47,13 +48,10 @@ async def ensure_temp_link_indexes():
     )
 
 
-async def create_temporary_link(
-    file_id: str,
-    action: str
-):
+async def create_temporary_link(file_id: str, action: str):
     """
-    Copy a MongoDB indexed file into LOG_CHANNEL
-    and create a five-hour temporary URL.
+    Find the selected file in the existing Auto-Filter MongoDB
+    and send a temporary copy to LOG_CHANNEL.
     """
 
     if not isinstance(file_id, str):
@@ -65,40 +63,34 @@ async def create_temporary_link(
         raise ValueError("Invalid file ID.")
 
     if action not in ("stream", "download"):
-        raise ValueError("Invalid link action.")
+        raise ValueError("Invalid action.")
 
     if not LOG_CHANNEL:
         raise RuntimeError("LOG_CHANNEL is not configured.")
 
     if not URL:
-        raise RuntimeError("Bot public URL is not configured.")
+        raise RuntimeError("Bot URL is not configured.")
 
-    await ensure_temp_link_indexes()
-
-    # Search both Primary and Secondary databases
-    # through the existing database retrieval function.
+    # Search using the existing Auto-Filter retrieval function.
+    # This checks the configured Primary/Secondary MongoDB setup.
     files = await get_file_details(file_id)
 
     if not files:
         raise FileNotFoundError(
-            "The requested file was not found in MongoDB."
+            "Selected file was not found in MongoDB."
         )
 
     selected = files[0]
 
-    stored_file_id = getattr(
-        selected,
-        "file_id",
-        None
-    )
+    stored_file_id = getattr(selected, "file_id", None)
 
     if not stored_file_id:
-        raise ValueError(
-            "MongoDB file ID is missing."
-        )
+        raise ValueError("Stored Telegram file ID is missing.")
 
-    # Use the same cached-media method already used
-    # by the existing Auto-Filter stream-link feature.
+    await ensure_temp_link_indexes()
+
+    # Same method already used by the existing Auto-Filter
+    # Stream Link feature in plugins/pmfilter.py.
     copied_message = await dreamxbotz.send_cached_media(
         chat_id=LOG_CHANNEL,
         file_id=stored_file_id
@@ -106,26 +98,8 @@ async def create_temporary_link(
 
     if not copied_message or not copied_message.id:
         raise RuntimeError(
-            "Could not copy the file into LOG_CHANNEL."
+            "Could not send media to LOG_CHANNEL."
         )
-
-    token = secrets.token_urlsafe(32)
-
-    now = datetime.now(timezone.utc)
-
-    expires_at = now + timedelta(
-        seconds=LINK_VALIDITY_SECONDS
-    )
-
-    delete_at = expires_at + timedelta(
-        seconds=RECORD_RETENTION_SECONDS
-    )
-
-    file_name = get_name(copied_message) or getattr(
-        selected,
-        "file_name",
-        "ChitroBari Media"
-    )
 
     secure_hash = get_hash(copied_message)
 
@@ -133,16 +107,34 @@ async def create_temporary_link(
         try:
             await dreamxbotz.delete_messages(
                 LOG_CHANNEL,
-                [copied_message.id]
+                copied_message.id
             )
         except Exception:
             logger.exception(
-                "Could not delete temporary message after hash failure."
+                "Failed to delete temporary copy after hash error."
             )
 
         raise RuntimeError(
-            "Could not identify the copied Telegram media."
+            "Could not generate media hash."
         )
+
+    now = datetime.now(timezone.utc)
+    expires_at = now + timedelta(
+        seconds=LINK_VALIDITY_SECONDS
+    )
+    delete_at = expires_at + timedelta(
+        seconds=RECORD_RETENTION_SECONDS
+    )
+
+    file_name = (
+        get_name(copied_message)
+        or getattr(selected, "file_name", None)
+        or "ChitroBari Media"
+    )
+
+    file_size = get_media_file_size(copied_message)
+
+    token = secrets.token_urlsafe(32)
 
     document = {
         "token": token,
@@ -151,16 +143,8 @@ async def create_temporary_link(
         "chat_id": int(LOG_CHANNEL),
         "message_id": int(copied_message.id),
         "file_name": file_name,
+        "file_size": int(file_size or 0),
         "secure_hash": secure_hash,
-        "file_size": int(
-            getattr(copied_message, "document", None).file_size
-            if getattr(copied_message, "document", None)
-            else getattr(
-                getattr(copied_message, "video", None),
-                "file_size",
-                0
-            ) or 0
-        ),
         "created_at": now,
         "expires_at": expires_at,
         "delete_at": delete_at,
@@ -172,27 +156,25 @@ async def create_temporary_link(
 
     except Exception:
         logger.exception(
-            "Could not save temporary link record."
+            "Failed to save temporary link record."
         )
 
         try:
             await dreamxbotz.delete_messages(
                 LOG_CHANNEL,
-                [copied_message.id]
+                copied_message.id
             )
         except Exception:
             logger.exception(
-                "Could not remove orphaned LOG_CHANNEL message."
+                "Failed to delete orphaned LOG_CHANNEL message."
             )
 
         raise RuntimeError(
-            "Could not save the temporary link."
+            "Could not save temporary link in MongoDB."
         )
 
-    base_url = URL.rstrip("/")
-
     generated_url = (
-        f"{base_url}/temp/{token}"
+        f"{URL.rstrip('/')}/temp/{token}"
     )
 
     return {
@@ -205,32 +187,25 @@ async def create_temporary_link(
 
 
 async def get_temporary_link(token: str):
-    """
-    Retrieve an active temporary link record.
-    Expired records are never served.
-    """
+    """Return a temporary link only while it is valid."""
 
     if not token or len(token) > 200:
         return None
 
     now = datetime.now(timezone.utc)
 
-    record = await TEMP_COLLECTION.find_one({
+    return await TEMP_COLLECTION.find_one({
         "token": token,
         "expires_at": {
             "$gt": now
         }
     })
 
-    return record
-
 
 async def cleanup_expired_temp_links():
     """
-    Delete expired Telegram copies from LOG_CHANNEL.
-
-    MongoDB TTL deletion is delayed by 24 hours
-    so this worker gets time to remove channel messages.
+    Remove expired temporary copies from LOG_CHANNEL.
+    MongoDB TTL removes their records later.
     """
 
     while True:
@@ -254,13 +229,11 @@ async def cleanup_expired_temp_links():
                     if chat_id and message_id:
                         await dreamxbotz.delete_messages(
                             int(chat_id),
-                            [int(message_id)]
+                            int(message_id)
                         )
 
                     await TEMP_COLLECTION.update_one(
-                        {
-                            "_id": record["_id"]
-                        },
+                        {"_id": record["_id"]},
                         {
                             "$set": {
                                 "cleanup_done": True,
@@ -272,13 +245,13 @@ async def cleanup_expired_temp_links():
                     )
 
                     logger.info(
-                        "Temporary Telegram message cleaned: %s",
+                        "Temporary media deleted: %s",
                         message_id
                     )
 
                 except Exception:
                     logger.exception(
-                        "Temporary message cleanup failed: %s",
+                        "Temporary media cleanup failed: %s",
                         message_id
                     )
 
@@ -287,18 +260,14 @@ async def cleanup_expired_temp_links():
 
         except Exception:
             logger.exception(
-                "Temporary link cleanup worker failed."
+                "Temporary link cleanup worker error."
             )
 
-        await asyncio.sleep(
-            CLEANUP_INTERVAL_SECONDS
-        )
+        await asyncio.sleep(CLEANUP_INTERVAL_SECONDS)
 
 
 def start_temp_link_cleanup():
-    """
-    Start the cleanup worker once.
-    """
+    """Start the cleanup worker once."""
 
     global _cleanup_task
 
