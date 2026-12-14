@@ -33,8 +33,13 @@ client = AsyncIOMotorClient(DATABASE_URI)
 db = client[DATABASE_NAME]
 instance = Instance.from_db(db)
 
-# secondary db
-if MULTIPLE_DB and DATABASE_URI2:
+# Secondary DB must be configured when MULTIPLE_DB is enabled.
+if MULTIPLE_DB and not DATABASE_URI2:
+    raise RuntimeError(
+        "MULTIPLE_DB is enabled but DATABASE_URI2 is missing."
+    )
+
+if MULTIPLE_DB:
     client2 = AsyncIOMotorClient(DATABASE_URI2)
     db2 = client2[DATABASE_NAME]
     instance2 = Instance.from_db(db2)
@@ -106,8 +111,8 @@ async def save_file(media):
         r"[_\-\.#+$%^&*()!~`,;:\"'?/<>\[\]{}=|\\]", " ", str(media.file_name)
     )
     file_name = re.sub(r"\s+", " ", file_name).strip()
-    saveMedia = Media
-    target_db = "Primary"
+    saveMedia = Media2 if MULTIPLE_DB else Media
+    target_db = "Secondary" if MULTIPLE_DB else "Primary"
     duplicate_filter = {"$or": [{"file_id": file_id}]}
     if file_unique_id:
         duplicate_filter["$or"].append({"file_unique_id": file_unique_id})
@@ -124,17 +129,6 @@ async def save_file(media):
     except Exception as e:
         logger.error("Error during duplicate check; continuing with save.", exc_info=e)
 
-    if MULTIPLE_DB:
-        try:
-            primary_db_size = await check_db_size(db)
-            if primary_db_size >= 407:
-                saveMedia = Media2
-                target_db = "Secondary"
-                logger.warning("Switching to Secondary DB due to size threshold.")
-        except Exception as e:
-            logger.error(
-                "Error during MULTIPLE_DB check; defaulting to primary DB.", exc_info=e
-            )
     try:
         cover_media = getattr(media, "video_cover", None) or getattr(media, "cover", None)
         cover_to_use = getattr(cover_media, "file_id", None)
