@@ -15,6 +15,10 @@ from database.ia_filterdb import Media, Media2
 from database.users_chats_db import db
 from database.website_api import setup_website_api
 from database.temporary_api import setup_temporary_api
+from database.temporary_links import (
+    ensure_temp_link_indexes,
+    start_temp_link_cleanup,
+)
 
 from info import (
     MULTIPLE_DB,
@@ -24,6 +28,7 @@ from info import (
     PORT,
     TIMEZONE,
     TZ,
+    BIND_ADDRESS,
 )
 
 from utils import temp
@@ -63,18 +68,27 @@ def get_plugins_names(plugins_dir="plugins"):
     plugins_path = Path(plugins_dir)
 
     if not plugins_path.exists():
-        logger.warning("Plugins directory not found: %s", plugins_path)
+        logger.warning(
+            "Plugins directory not found: %s",
+            plugins_path
+        )
         return []
 
     return [
-        ".".join(file.relative_to(plugins_path).with_suffix("").parts)
-        for file in sorted(plugins_path.rglob("*.py"))
+        ".".join(
+            file.relative_to(plugins_path)
+            .with_suffix("")
+            .parts
+        )
+        for file in sorted(
+            plugins_path.rglob("*.py")
+        )
         if file.name != "__init__.py"
     ]
 
 
 async def dreamxbotz_start():
-    logger.info('\n\nInitializing DreamxBotz')
+    logger.info("\n\nInitializing DreamxBotz")
 
     dreamxbotz.loop = asyncio.get_running_loop()
 
@@ -99,6 +113,7 @@ async def dreamxbotz_start():
         asyncio.create_task(ping_server())
 
     b_users, b_chats = await db.get_banned()
+
     temp.BANNED_USERS = set(b_users)
     temp.BANNED_CHATS = set(b_chats)
 
@@ -111,16 +126,27 @@ async def dreamxbotz_start():
 
         logger.info(
             "Multiple Database Mode On. "
-            "All new media files will be saved in Secondary DB."
+            "New media files will be saved in Secondary DB."
         )
-
     else:
         await Media.ensure_indexes()
 
         logger.info(
-            "Single DB Mode On. "
-            "All media files will be saved in Primary DB."
+            "Single Database Mode On. "
+            "Media files will be saved in Primary DB."
         )
+
+    # =====================================================
+    # TEMPORARY LINK DATABASE INITIALIZATION
+    # =====================================================
+
+    await ensure_temp_link_indexes()
+
+    start_temp_link_cleanup()
+
+    logger.info(
+        "ChitroBari temporary-link cleanup worker started."
+    )
 
     # =====================================================
     # BOT INITIALIZATION
@@ -133,9 +159,11 @@ async def dreamxbotz_start():
     temp.B_NAME = me.first_name
     temp.B_LINK = me.mention
 
-    dreamxbotz.username = '@' + me.username
+    dreamxbotz.username = "@" + me.username
 
-    asyncio.create_task(check_expired_premium(dreamxbotz))
+    asyncio.create_task(
+        check_expired_premium(dreamxbotz)
+    )
 
     logger.info(
         f"{me.first_name} with Pyrogram v{__version__} "
@@ -172,7 +200,7 @@ async def dreamxbotz_start():
     setup_website_api(web_app)
 
     # =====================================================
-    # CHITROBARI TEMPORARY STREAM / DOWNLOAD API
+    # TEMPORARY STREAM / DOWNLOAD API
     # =====================================================
 
     setup_temporary_api(web_app)
@@ -185,16 +213,15 @@ async def dreamxbotz_start():
 
     await app.setup()
 
-    bind_address = "0.0.0.0"
-
     await web.TCPSite(
         app,
-        bind_address,
+        BIND_ADDRESS,
         PORT
     ).start()
 
     logger.info(
-        "Website API started successfully on port %s",
+        "Website API started on %s:%s",
+        BIND_ADDRESS,
         PORT
     )
 
@@ -208,17 +235,19 @@ async def dreamxbotz_start():
         await dreamxbotz.stop()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     try:
-        logger.info('Service started...')
+        logger.info("Service started...")
         asyncio.run(dreamxbotz_start())
 
     except FloodWait as e:
         logger.info(
-            f"FloodWait! Sleeping for {e.value} seconds then restarting..."
+            "FloodWait! Sleeping for %s seconds then restarting...",
+            e.value
         )
+
         time.sleep(e.value)
         asyncio.run(dreamxbotz_start())
 
     except KeyboardInterrupt:
-        logger.info('Service stopped. Bye.')
+        logger.info("Service stopped. Bye.")
