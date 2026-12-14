@@ -22,10 +22,29 @@ import aiohttp
 from pymongo import UpdateOne
 
 from database.ia_filterdb import db, db2
-from info import COLLECTION_NAME, TMDB_API_KEY
+from info import COLLECTION_NAME, TMDB_API_KEY, MULTIPLE_DB
 
-SOURCE_COLLECTION = db[str(COLLECTION_NAME)]
+logger = logging.getLogger(__name__)
+
+# ============================================================
+# DATABASE COLLECTIONS
+# ============================================================
+
+# Old media: Primary MongoDB
+# New media: Secondary MongoDB
+
+SOURCE_COLLECTIONS = [
+    db[str(COLLECTION_NAME)]
+]
+
+if MULTIPLE_DB:
+    SOURCE_COLLECTIONS.append(
+        db2[str(COLLECTION_NAME)]
+    )
+
+# Website catalogue always stays in Secondary DB
 CATALOG_COLLECTION = db2["CHITROBARI_CATALOG"]
+
 FILES_COLLECTION = db2["CHITROBARI_CATALOG_FILES"]
 
 CATALOG_VERSION = 4
@@ -34,6 +53,32 @@ DEFAULT_LIMIT = 20
 MAX_LIMIT = 50
 BUILD_INTERVAL = 1800
 
+# ============================================================
+# READ MEDIA FROM BOTH DATABASES
+# ============================================================
+
+async def iter_source_documents():
+
+    projection = {
+        "_id": 1,
+        "file_id": 1,
+        "file_name": 1,
+        "file_size": 1,
+        "file_type": 1,
+        "mime_type": 1,
+        "cover": 1,
+    }
+
+    for source_collection in SOURCE_COLLECTIONS:
+
+        cursor = source_collection.find(
+            {},
+            projection
+        ).batch_size(BATCH_SIZE)
+
+        async for document in cursor:
+            yield document
+            
 BUILD_LOCK = asyncio.Lock()
 _BUILDING = False
 _BUILD_ERROR = None
@@ -658,20 +703,8 @@ async def rebuild_catalogue(force=False):
 
             async with aiohttp.ClientSession(timeout=timeout) as session:
 
-                cursor = SOURCE_COLLECTION.find(
-                    {},
-                    {
-                        "_id": 1,
-                        "file_id": 1,
-                        "file_name": 1,
-                        "file_size": 1,
-                        "file_type": 1,
-                        "mime_type": 1,
-                        "cover": 1,
-                    }
-                ).batch_size(BATCH_SIZE)
-
-                async for document in cursor:
+                # Read old and new media from both databases
+                async for document in iter_source_documents():
                     scanned += 1
 
                     filename = document.get("file_name", "")
