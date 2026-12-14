@@ -727,6 +727,23 @@ async def safe_bulk_write(collection, operations):
 
 
 # ============================================================
+# SOURCE DOCUMENT ITERATOR
+# ============================================================
+
+async def iter_source_documents():
+    """
+    Read indexed media from all configured source collections.
+    Supports Primary DB and Secondary DB.
+    Does not modify or delete source documents.
+    """
+
+    for collection in SOURCE_COLLECTIONS:
+        cursor = collection.find({}).batch_size(BATCH_SIZE)
+
+        async for document in cursor:
+            yield document
+
+# ============================================================
 # FULL CATALOGUE REBUILD
 # ============================================================
 
