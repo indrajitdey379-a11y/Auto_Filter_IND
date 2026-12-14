@@ -216,6 +216,3 @@ if __name__ == '__main__':
 
     except KeyboardInterrupt:
         logger.info('Service stopped. Bye.')
-
-
-46
