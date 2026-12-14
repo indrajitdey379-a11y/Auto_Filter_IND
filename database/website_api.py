@@ -1,30 +1,12 @@
 
 """
 CHITROBARI WEBSITE API
-Version: 4.0
+Version: 5.0
 
-Architecture:
-Website -> Railway Bot API -> MongoDB
+Website -> Bot API -> MongoDB
 
-Original collection:
-    IND_BOTZ (read only)
-
-Catalogue:
-    CHITROBARI_CATALOG
-
-File mapping:
-    CHITROBARI_CATALOG_FILES
-
-Features:
-    - API key authentication
-    - TMDB verified catalogue
-    - Movie variants
-    - Series seasons and episodes
-    - Combined season packs
-    - Multiple quality/language variants
-    - Catalogue status
-    - Manual rebuild
-    - Automatic refresh
+Original indexed media remains unchanged.
+Catalogue and file mappings are stored separately.
 """
 
 import os
@@ -36,7 +18,6 @@ import re
 from aiohttp import web
 
 from info import COLLECTION_NAME
-
 from database.ia_filterdb import db2, get_file_details
 
 from database.catalog_engine import (
@@ -48,7 +29,6 @@ from database.catalog_engine import (
 
 
 logger = logging.getLogger(__name__)
-
 
 # ============================================================
 # CONFIGURATION
@@ -65,12 +45,10 @@ DEFAULT_LIMIT = 20
 MAX_LIMIT = 50
 MAX_SEARCH_LENGTH = 150
 
-CATALOG_REFRESH_INTERVAL = 1800
-
 CATALOG_COLLECTION = db2["CHITROBARI_CATALOG"]
 FILES_COLLECTION = db2["CHITROBARI_CATALOG_FILES"]
 
-_BACKGROUND_TASK = None
+_INITIALIZED = False
 
 
 # ============================================================
@@ -85,7 +63,7 @@ async def website_auth(request, handler):
 
     if not API_KEY:
         logger.error(
-            "[WEBSITE API] WEBSITE_API_KEY is not configured."
+            "WEBSITE_API_KEY is not configured."
         )
 
         return web.json_response(
@@ -230,7 +208,7 @@ def get_limit(request):
 
 
 # ============================================================
-# SERIALIZATION HELPERS
+# SERIALIZATION
 # ============================================================
 
 def safe_int(value, default=0):
@@ -243,10 +221,6 @@ def safe_int(value, default=0):
 
 
 def make_variant(document):
-
-    """
-    Convert one indexed file mapping into a Website variant.
-    """
 
     return {
         "id": str(document.get("file_id") or ""),
@@ -354,7 +328,7 @@ async def catalog(request):
     except Exception:
 
         logger.exception(
-            "[WEBSITE API] Catalogue search failed."
+            "Website catalogue search failed."
         )
 
         return error_response(
@@ -369,12 +343,6 @@ async def catalog(request):
 
 async def find_file_mapping(file_id, selected):
 
-    """
-    Find the group mapping for the selected Telegram file.
-
-    The original source collection is not modified.
-    """
-
     mapping = await FILES_COLLECTION.find_one({
         "file_id": str(file_id)
     })
@@ -382,8 +350,6 @@ async def find_file_mapping(file_id, selected):
     if mapping:
         return mapping
 
-    # Some older indexed documents may use _id
-    # as the identifier instead of file_id.
     source_id = getattr(
         selected,
         "_id",
@@ -520,7 +486,6 @@ def build_series_response(
 ):
 
     seasons = {}
-
     season_packs = []
 
     for record in records:
@@ -537,7 +502,6 @@ def build_series_response(
             record.get("is_combined_pack")
         )
 
-        # Combined season pack is separate.
         if is_pack:
 
             season_packs.append({
@@ -573,9 +537,6 @@ def build_series_response(
         seasons[season][episode].append(
             variant
         )
-
-    # Build only episodes which actually exist
-    # in the indexed Telegram collection.
 
     season_list = []
 
@@ -681,7 +642,6 @@ async def media_details(request):
                 400
             )
 
-        # Get the selected original Telegram file.
         selected_files = await get_file_details(
             file_id
         )
@@ -694,20 +654,12 @@ async def media_details(request):
 
         selected = selected_files[0]
 
-        # Resolve the TMDB verified group through
-        # the separate mapping collection.
         mapping = await find_file_mapping(
             file_id,
             selected
         )
 
         if not mapping:
-
-            logger.warning(
-                "[DETAILS] Mapping not found for file: %s",
-                file_id
-            )
-
             return error_response(
                 "Catalogue mapping not found. Please rebuild the catalogue.",
                 404
@@ -787,7 +739,7 @@ async def media_details(request):
     except Exception:
 
         logger.exception(
-            "[WEBSITE API] Media details failed."
+            "Website media details failed."
         )
 
         return error_response(
@@ -866,7 +818,7 @@ async def database_status(request):
     except Exception:
 
         logger.exception(
-            "[WEBSITE API] Database status failed."
+            "Website database status failed."
         )
 
         return error_response(
@@ -914,7 +866,7 @@ async def rebuild(request):
     except Exception:
 
         logger.exception(
-            "[WEBSITE API] Could not start rebuild."
+            "Could not start catalogue rebuild."
         )
 
         return error_response(
@@ -924,104 +876,30 @@ async def rebuild(request):
 
 
 # ============================================================
-# AUTOMATIC REFRESH LOOP
-# ============================================================
-
-async def catalogue_refresh_loop():
-
-    logger.info(
-        "[CATALOGUE] Automatic refresh loop started."
-    )
-
-    while True:
-
-        try:
-
-            await asyncio.sleep(
-                CATALOG_REFRESH_INTERVAL
-            )
-
-            status = await catalogue_status()
-
-            if status.get("building"):
-                continue
-
-            logger.info(
-                "[CATALOGUE] Scheduled refresh started."
-            )
-
-            result = await rebuild_catalogue(
-                force=True
-            )
-
-            if result.get("success"):
-
-                logger.info(
-                    "[CATALOGUE] Scheduled refresh completed: %s",
-                    result
-                )
-
-            else:
-
-                logger.error(
-                    "[CATALOGUE] Scheduled refresh failed: %s",
-                    result
-                )
-
-        except asyncio.CancelledError:
-
-            logger.info(
-                "[CATALOGUE] Refresh loop stopped."
-            )
-
-            raise
-
-        except Exception:
-
-            logger.exception(
-                "[CATALOGUE] Scheduled refresh error."
-            )
-
-            await asyncio.sleep(60)
-
-
-# ============================================================
 # STARTUP INITIALIZATION
 # ============================================================
 
 async def initialize_catalogue():
 
-    global _BACKGROUND_TASK
+    global _INITIALIZED
+
+    if _INITIALIZED:
+        return
 
     try:
 
-        logger.info(
-            "=========================================="
-        )
-
-        logger.info(
-            "CHITROBARI CATALOGUE INITIALIZATION"
-        )
-
         await start_catalogue_engine()
 
-        if (
-            _BACKGROUND_TASK is None
-            or _BACKGROUND_TASK.done()
-        ):
-
-            _BACKGROUND_TASK = asyncio.create_task(
-                catalogue_refresh_loop()
-            )
+        _INITIALIZED = True
 
         logger.info(
-            "[CATALOGUE] Initialization completed."
+            "ChitroBari catalogue initialization completed."
         )
 
     except Exception:
 
         logger.exception(
-            "[CATALOGUE] Initialization failed."
+            "Catalogue initialization failed."
         )
 
 
@@ -1036,42 +914,35 @@ def setup_website_api(app):
         "_chitrobari_website_api_registered",
         False
     ):
-
         logger.warning(
-            "[WEBSITE API] Already registered."
+            "Website API already registered."
         )
-
         return
 
     app.middlewares.append(
         website_auth
     )
 
-    # Health.
     app.router.add_get(
         "/api/website/health",
         health
     )
 
-    # Database and catalogue status.
     app.router.add_get(
         "/api/website/database-status",
         database_status
     )
 
-    # Catalogue listing and search.
     app.router.add_get(
         "/api/website/catalog",
         catalog
     )
 
-    # Movie and Series details.
     app.router.add_get(
         "/api/website/media/{id}",
         media_details
     )
 
-    # Manual catalogue rebuild.
     app.router.add_post(
         "/api/website/catalog/rebuild",
         rebuild
@@ -1084,26 +955,5 @@ def setup_website_api(app):
     )
 
     logger.info(
-        "=========================================="
-    )
-
-    logger.info(
-        "CHITROBARI WEBSITE API STARTED"
-    )
-
-    logger.info(
-        "Source: %s",
-        COLLECTION_NAME
-    )
-
-    logger.info(
-        "Catalogue: CHITROBARI_CATALOG"
-    )
-
-    logger.info(
-        "File mappings: CHITROBARI_CATALOG_FILES"
-    )
-
-    logger.info(
-        "=========================================="
+        "CHITROBARI WEBSITE API STARTED."
     )
