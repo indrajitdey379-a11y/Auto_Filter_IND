@@ -10,10 +10,21 @@ import asyncio
 from datetime import date, datetime
 from pathlib import Path
 from aiohttp import web
+
 from database.ia_filterdb import Media, Media2
 from database.users_chats_db import db
 from database.website_api import setup_website_api
-from info import MULTIPLE_DB, ON_HEROKU, LOG_STR, LOG_CHANNEL, PORT, TIMEZONE, TZ
+
+from info import (
+    MULTIPLE_DB,
+    ON_HEROKU,
+    LOG_STR,
+    LOG_CHANNEL,
+    PORT,
+    TIMEZONE,
+    TZ,
+)
+
 from utils import temp
 from Script import script
 from plugins import web_server, check_expired_premium, keep_alive
@@ -22,9 +33,11 @@ from dreamxbotz.util.keepalive import ping_server
 from dreamxbotz.Bot.clients import initialize_clients
 from PIL import Image
 
+
 Image.MAX_IMAGE_PIXELS = 500_000_000
 
 logger = logging.getLogger(__name__)
+
 logging.config.fileConfig('logging.conf')
 logging.getLogger().setLevel(logging.INFO)
 logging.getLogger("pyrogram").setLevel(logging.ERROR)
@@ -33,12 +46,14 @@ logging.getLogger("aiohttp").setLevel(logging.ERROR)
 logging.getLogger("aiohttp.web").setLevel(logging.ERROR)
 logging.getLogger("pymongo").setLevel(logging.WARNING)
 
+
 try:
     import uvloop
     uvloop.install()
     logger.info("uvloop installed as event-loop policy.")
 except ImportError:
     pass
+
 
 botStartTime = time.time()
 
@@ -72,7 +87,10 @@ async def dreamxbotz_start():
     plugins_names = get_plugins_names()
 
     if plugins_names:
-        logger.info("Plugins Loaded: %d plugins found.", len(plugins_names))
+        logger.info(
+            "Plugins Loaded: %d plugins found.",
+            len(plugins_names)
+        )
     else:
         logger.warning("No plugins found.")
 
@@ -83,18 +101,34 @@ async def dreamxbotz_start():
     temp.BANNED_USERS = set(b_users)
     temp.BANNED_CHATS = set(b_chats)
 
-    await Media.ensure_indexes()
+    # =====================================================
+    # DATABASE INDEX INITIALIZATION
+    # =====================================================
 
     if MULTIPLE_DB:
+        # Multiple DB mode:
+        # Do not create indexes on the full Primary DB.
+        # All new media files are stored in Secondary DB.
         await Media2.ensure_indexes()
+
         logger.info(
             "Multiple Database Mode On. "
-            "Now Files Will Be Saved In Second DB If First DB Is Full"
+            "All new media files will be saved in Secondary DB."
         )
+
     else:
+        # Single DB mode:
+        # Save and index media in Primary DB.
+        await Media.ensure_indexes()
+
         logger.info(
-            "Single DB Mode On! Files Will Be Saved In First Database"
+            "Single DB Mode On. "
+            "All media files will be saved in Primary DB."
         )
+
+    # =====================================================
+    # BOT INITIALIZATION
+    # =====================================================
 
     me = bot_info
 
@@ -129,10 +163,16 @@ async def dreamxbotz_start():
         )
     )
 
-    # Existing web server
+    # =====================================================
+    # EXISTING WEB SERVER
+    # =====================================================
+
     web_app = await web_server()
 
-    # ChitroBari Website API
+    # =====================================================
+    # CHITROBARI WEBSITE API
+    # =====================================================
+
     setup_website_api(web_app)
 
     app = web.AppRunner(web_app)
@@ -176,3 +216,6 @@ if __name__ == '__main__':
 
     except KeyboardInterrupt:
         logger.info('Service stopped. Bye.')
+
+
+46
