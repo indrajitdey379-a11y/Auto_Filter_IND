@@ -14,6 +14,7 @@ from aiohttp import web
 from database.ia_filterdb import Media, Media2
 from database.users_chats_db import db
 from database.website_api import setup_website_api
+from database.temporary_api import setup_temporary_api
 
 from info import (
     MULTIPLE_DB,
@@ -106,9 +107,6 @@ async def dreamxbotz_start():
     # =====================================================
 
     if MULTIPLE_DB:
-        # Multiple DB mode:
-        # Do not create indexes on the full Primary DB.
-        # All new media files are stored in Secondary DB.
         await Media2.ensure_indexes()
 
         logger.info(
@@ -117,8 +115,6 @@ async def dreamxbotz_start():
         )
 
     else:
-        # Single DB mode:
-        # Save and index media in Primary DB.
         await Media.ensure_indexes()
 
         logger.info(
@@ -174,6 +170,16 @@ async def dreamxbotz_start():
     # =====================================================
 
     setup_website_api(web_app)
+
+    # =====================================================
+    # CHITROBARI TEMPORARY STREAM / DOWNLOAD API
+    # =====================================================
+
+    setup_temporary_api(web_app)
+
+    logger.info(
+        "ChitroBari Website API and Temporary Link API registered."
+    )
 
     app = web.AppRunner(web_app)
 
