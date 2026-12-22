@@ -16,16 +16,19 @@ from dreamxbotz.util.file_properties import (
 logger = logging.getLogger(__name__)
 
 TEMP_COLLECTION = db2["CHITROBARI_TEMP_LINKS"]
+MEDIA_CACHE_COLLECTION = db2["CHITROBARI_TEMP_MEDIA_CACHE"]
 
 LINK_VALIDITY_SECONDS = 5 * 60 * 60
+CACHE_VALIDITY_SECONDS = 5 * 60 * 60
 CLEANUP_INTERVAL_SECONDS = 60
 RECORD_RETENTION_SECONDS = 24 * 60 * 60
 
 _cleanup_task = None
+_file_locks = {}
 
 
 async def ensure_temp_link_indexes():
-    """Create MongoDB indexes for temporary links."""
+    """Create indexes for temporary links and media cache."""
 
     await TEMP_COLLECTION.create_index(
         "token",
@@ -47,50 +50,94 @@ async def ensure_temp_link_indexes():
         name="chitrobari_temp_cleanup"
     )
 
+    await MEDIA_CACHE_COLLECTION.create_index(
+        "expires_at",
+        name="chitrobari_media_cache_expiry"
+    )
 
-async def create_temporary_link(file_id: str, action: str):
+
+def get_file_lock(file_id):
+    """Return a lock so simultaneous requests do not create duplicate copies."""
+
+    if file_id not in _file_locks:
+        _file_locks[file_id] = asyncio.Lock()
+
+    return _file_locks[file_id]
+
+
+async def get_or_create_media_copy(file_id, selected):
     """
-    Find the selected file in the existing Auto-Filter MongoDB
-    and send a temporary copy to LOG_CHANNEL.
+    Reuse an existing LOG_CHANNEL copy.
+    Create a new copy only when no valid cached copy exists.
     """
 
-    if not isinstance(file_id, str):
-        raise ValueError("Invalid file ID.")
+    now = datetime.now(timezone.utc)
 
-    file_id = file_id.strip()
+    cached = await MEDIA_CACHE_COLLECTION.find_one({
+        "_id": file_id,
+        "expires_at": {"$gt": now}
+    })
 
-    if not file_id or len(file_id) > 500:
-        raise ValueError("Invalid file ID.")
+    if cached:
+        try:
+            message = await dreamxbotz.get_messages(
+                chat_id=LOG_CHANNEL,
+                message_ids=int(cached["message_id"])
+            )
 
-    if action not in ("stream", "download"):
-        raise ValueError("Invalid action.")
+            if message and not getattr(message, "empty", False):
+                new_expiry = now + timedelta(
+                    seconds=CACHE_VALIDITY_SECONDS
+                )
 
-    if not LOG_CHANNEL:
-        raise RuntimeError("LOG_CHANNEL is not configured.")
+                await MEDIA_CACHE_COLLECTION.update_one(
+                    {"_id": file_id},
+                    {
+                        "$set": {
+                            "expires_at": new_expiry,
+                            "updated_at": now
+                        }
+                    }
+                )
 
-    if not URL:
-        raise RuntimeError("Bot URL is not configured.")
+                return {
+                    "chat_id": int(LOG_CHANNEL),
+                    "message_id": int(message.id),
+                    "secure_hash": cached["secure_hash"],
+                    "file_name": (
+                        cached.get("file_name")
+                        or get_name(message)
+                        or getattr(selected, "file_name", None)
+                        or "ChitroBari Media"
+                    ),
+                    "file_size": int(
+                        cached.get("file_size")
+                        or get_media_file_size(message)
+                        or 0
+                    )
+                }
 
-    # Search using the existing Auto-Filter retrieval function.
-    # This checks the configured Primary/Secondary MongoDB setup.
-    files = await get_file_details(file_id)
+        except Exception:
+            logger.exception(
+                "Cached Telegram message could not be verified."
+            )
 
-    if not files:
-        raise FileNotFoundError(
-            "Selected file was not found in MongoDB."
-        )
+            # Do not create another copy if Telegram verification
+            # failed due to a temporary network/API error.
+            raise RuntimeError(
+                "Could not verify cached Telegram media. Please retry."
+            )
 
-    selected = files[0]
+        # The cached message was deleted or is unavailable.
+        await MEDIA_CACHE_COLLECTION.delete_one({
+            "_id": file_id
+        })
 
     stored_file_id = getattr(selected, "file_id", None)
 
     if not stored_file_id:
         raise ValueError("Stored Telegram file ID is missing.")
 
-    await ensure_temp_link_indexes()
-
-    # Same method already used by the existing Auto-Filter
-    # Stream Link feature in plugins/pmfilter.py.
     copied_message = await dreamxbotz.send_cached_media(
         chat_id=LOG_CHANNEL,
         file_id=stored_file_id
@@ -111,20 +158,12 @@ async def create_temporary_link(file_id: str, action: str):
             )
         except Exception:
             logger.exception(
-                "Failed to delete temporary copy after hash error."
+                "Failed to delete copy after hash error."
             )
 
         raise RuntimeError(
             "Could not generate media hash."
         )
-
-    now = datetime.now(timezone.utc)
-    expires_at = now + timedelta(
-        seconds=LINK_VALIDITY_SECONDS
-    )
-    delete_at = expires_at + timedelta(
-        seconds=RECORD_RETENTION_SECONDS
-    )
 
     file_name = (
         get_name(copied_message)
@@ -132,46 +171,109 @@ async def create_temporary_link(file_id: str, action: str):
         or "ChitroBari Media"
     )
 
-    file_size = get_media_file_size(copied_message)
+    file_size = int(
+        get_media_file_size(copied_message) or 0
+    )
+
+    expires_at = now + timedelta(
+        seconds=CACHE_VALIDITY_SECONDS
+    )
+
+    cache_document = {
+        "_id": file_id,
+        "chat_id": int(LOG_CHANNEL),
+        "message_id": int(copied_message.id),
+        "secure_hash": secure_hash,
+        "file_name": file_name,
+        "file_size": file_size,
+        "created_at": now,
+        "updated_at": now,
+        "expires_at": expires_at,
+    }
+
+    await MEDIA_CACHE_COLLECTION.replace_one(
+        {"_id": file_id},
+        cache_document,
+        upsert=True
+    )
+
+    return {
+        "chat_id": int(LOG_CHANNEL),
+        "message_id": int(copied_message.id),
+        "secure_hash": secure_hash,
+        "file_name": file_name,
+        "file_size": file_size
+    }
+
+
+async def create_temporary_link(file_id: str, action: str):
+    """
+    Generate a temporary Stream/Download link.
+    Reuse one Telegram copy for the same indexed file.
+    """
+
+    if not isinstance(file_id, str):
+        raise ValueError("Invalid file ID.")
+
+    file_id = file_id.strip()
+
+    if not file_id or len(file_id) > 500:
+        raise ValueError("Invalid file ID.")
+
+    if action not in ("stream", "download"):
+        raise ValueError("Invalid action.")
+
+    if not LOG_CHANNEL:
+        raise RuntimeError("LOG_CHANNEL is not configured.")
+
+    if not URL:
+        raise RuntimeError("Bot URL is not configured.")
+
+    await ensure_temp_link_indexes()
+
+    files = await get_file_details(file_id)
+
+    if not files:
+        raise FileNotFoundError(
+            "Selected file was not found in MongoDB."
+        )
+
+    selected = files[0]
+
+    async with get_file_lock(file_id):
+        media = await get_or_create_media_copy(
+            file_id,
+            selected
+        )
+
+    now = datetime.now(timezone.utc)
+
+    expires_at = now + timedelta(
+        seconds=LINK_VALIDITY_SECONDS
+    )
+
+    delete_at = expires_at + timedelta(
+        seconds=RECORD_RETENTION_SECONDS
+    )
 
     token = secrets.token_urlsafe(32)
 
     document = {
         "token": token,
-        "file_id": str(stored_file_id),
+        "file_id": file_id,
         "action": action,
-        "chat_id": int(LOG_CHANNEL),
-        "message_id": int(copied_message.id),
-        "file_name": file_name,
-        "file_size": int(file_size or 0),
-        "secure_hash": secure_hash,
+        "chat_id": media["chat_id"],
+        "message_id": media["message_id"],
+        "secure_hash": media["secure_hash"],
+        "file_name": media["file_name"],
+        "file_size": media["file_size"],
         "created_at": now,
         "expires_at": expires_at,
         "delete_at": delete_at,
         "cleanup_done": False,
     }
 
-    try:
-        await TEMP_COLLECTION.insert_one(document)
-
-    except Exception:
-        logger.exception(
-            "Failed to save temporary link record."
-        )
-
-        try:
-            await dreamxbotz.delete_messages(
-                LOG_CHANNEL,
-                copied_message.id
-            )
-        except Exception:
-            logger.exception(
-                "Failed to delete orphaned LOG_CHANNEL message."
-            )
-
-        raise RuntimeError(
-            "Could not save temporary link in MongoDB."
-        )
+    await TEMP_COLLECTION.insert_one(document)
 
     generated_url = (
         f"{URL.rstrip('/')}/temp/{token}"
@@ -180,7 +282,7 @@ async def create_temporary_link(file_id: str, action: str):
     return {
         "url": generated_url,
         "action": action,
-        "fileName": file_name,
+        "fileName": media["file_name"],
         "expiresAt": expires_at.isoformat(),
         "validForSeconds": LINK_VALIDITY_SECONDS,
     }
@@ -204,24 +306,64 @@ async def get_temporary_link(token: str):
 
 async def cleanup_expired_temp_links():
     """
-    Remove expired temporary copies from LOG_CHANNEL.
-    MongoDB TTL removes their records later.
+    Delete expired cached media copies.
+    Also clean up old temporary-link records created by
+    the previous version of this system.
     """
 
     while True:
         try:
             now = datetime.now(timezone.utc)
 
-            cursor = TEMP_COLLECTION.find({
+            # Clean expired media cache copies.
+            cursor = MEDIA_CACHE_COLLECTION.find({
+                "expires_at": {
+                    "$lte": now
+                }
+            }).limit(100)
+
+            async for record in cursor:
+                file_id = record.get("_id")
+                chat_id = record.get("chat_id")
+                message_id = record.get("message_id")
+
+                try:
+                    if chat_id and message_id:
+                        await dreamxbotz.delete_messages(
+                            int(chat_id),
+                            int(message_id)
+                        )
+
+                    await MEDIA_CACHE_COLLECTION.delete_one({
+                        "_id": file_id
+                    })
+
+                    logger.info(
+                        "Expired cached media deleted: %s",
+                        message_id
+                    )
+
+                except Exception:
+                    logger.exception(
+                        "Cached media cleanup failed: %s",
+                        message_id
+                    )
+
+            # Clean old records from the previous implementation.
+            # New records are cleaned through MEDIA_CACHE_COLLECTION.
+            old_cursor = TEMP_COLLECTION.find({
                 "expires_at": {
                     "$lte": now
                 },
                 "cleanup_done": {
                     "$ne": True
+                },
+                "file_id": {
+                    "$exists": False
                 }
             }).limit(100)
 
-            async for record in cursor:
+            async for record in old_cursor:
                 chat_id = record.get("chat_id")
                 message_id = record.get("message_id")
 
@@ -244,14 +386,9 @@ async def cleanup_expired_temp_links():
                         }
                     )
 
-                    logger.info(
-                        "Temporary media deleted: %s",
-                        message_id
-                    )
-
                 except Exception:
                     logger.exception(
-                        "Temporary media cleanup failed: %s",
+                        "Old temporary media cleanup failed: %s",
                         message_id
                     )
 
