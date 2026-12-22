@@ -22,14 +22,29 @@ LINK_VALIDITY_SECONDS = 5 * 60 * 60
 CACHE_VALIDITY_SECONDS = 5 * 60 * 60
 CLEANUP_INTERVAL_SECONDS = 60
 RECORD_RETENTION_SECONDS = 24 * 60 * 60
+MIN_CACHE_REMAINING_SECONDS = 60
 
 _cleanup_task = None
 _file_locks = {}
 
 
-async def ensure_temp_link_indexes():
-    """Create required MongoDB indexes."""
+def utc_now():
+    return datetime.now(timezone.utc)
 
+
+def normalize_datetime(value):
+    """Convert MongoDB datetime to timezone-aware UTC."""
+
+    if not isinstance(value, datetime):
+        return None
+
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+
+    return value.astimezone(timezone.utc)
+
+
+async def ensure_temp_link_indexes():
     await TEMP_COLLECTION.create_index(
         "token",
         unique=True,
@@ -54,8 +69,6 @@ async def ensure_temp_link_indexes():
 
 
 def get_file_lock(file_id):
-    """Prevent duplicate copies for simultaneous requests."""
-
     if file_id not in _file_locks:
         _file_locks[file_id] = asyncio.Lock()
 
@@ -63,43 +76,45 @@ def get_file_lock(file_id):
 
 
 async def delete_telegram_message(chat_id, message_id):
-    """Delete a Telegram message safely."""
-
     if not chat_id or not message_id:
-        return
+        return False
 
     try:
         await dreamxbotz.delete_messages(
             int(chat_id),
             int(message_id)
         )
+        return True
+
     except Exception as error:
-        # Telegram may report that an already-deleted message
-        # cannot be found. Log it and let cleanup continue.
         logger.warning(
             "Telegram message deletion issue (%s): %s",
             message_id,
             error
         )
+        return False
 
 
 async def get_or_create_media_copy(file_id, selected):
-    """
-    Reuse the existing LOG_CHANNEL copy for five hours.
-    Create a new copy only if the previous cache has expired
-    or its Telegram message is no longer available.
-    """
+    """Reuse a cached LOG_CHANNEL copy for up to five hours."""
 
-    now = datetime.now(timezone.utc)
+    now = utc_now()
 
     cached = await MEDIA_CACHE_COLLECTION.find_one({
         "_id": file_id
     })
 
     if cached:
-        cache_expiry = cached.get("expires_at")
+        cache_expiry = normalize_datetime(
+            cached.get("expires_at")
+        )
 
-        if cache_expiry and cache_expiry > now:
+        remaining = (
+            (cache_expiry - now).total_seconds()
+            if cache_expiry else 0
+        )
+
+        if remaining > MIN_CACHE_REMAINING_SECONDS:
             try:
                 message = await dreamxbotz.get_messages(
                     chat_id=LOG_CHANNEL,
@@ -121,25 +136,29 @@ async def get_or_create_media_copy(file_id, selected):
                             cached.get("file_size")
                             or get_media_file_size(message)
                             or 0
-                        )
+                        ),
+                        "expires_at": cache_expiry,
                     }
 
             except Exception as error:
                 logger.exception(
                     "Could not verify cached Telegram media."
                 )
-
                 raise RuntimeError(
-                    "Could not verify cached Telegram media. "
-                    "Please retry."
+                    "Could not verify cached Telegram media. Please retry."
                 ) from error
 
-        # The cache expired or its Telegram message disappeared.
-        # Remove the old copy before creating another one.
-        await delete_telegram_message(
+        # Expired or nearly expired cache.
+        deleted = await delete_telegram_message(
             cached.get("chat_id"),
             cached.get("message_id")
         )
+
+        if not deleted:
+            raise RuntimeError(
+                "Old cached Telegram message could not be deleted. "
+                "Please retry."
+            )
 
         await MEDIA_CACHE_COLLECTION.delete_one({
             "_id": file_id
@@ -167,10 +186,7 @@ async def get_or_create_media_copy(file_id, selected):
             LOG_CHANNEL,
             copied_message.id
         )
-
-        raise RuntimeError(
-            "Could not generate media hash."
-        )
+        raise RuntimeError("Could not generate media hash.")
 
     file_name = (
         get_name(copied_message)
@@ -182,8 +198,8 @@ async def get_or_create_media_copy(file_id, selected):
         get_media_file_size(copied_message) or 0
     )
 
-    # Fixed expiry: five hours from the first copy creation.
-    expires_at = now + timedelta(
+    created_at = utc_now()
+    expires_at = created_at + timedelta(
         seconds=CACHE_VALIDITY_SECONDS
     )
 
@@ -194,8 +210,8 @@ async def get_or_create_media_copy(file_id, selected):
         "secure_hash": secure_hash,
         "file_name": file_name,
         "file_size": file_size,
-        "created_at": now,
-        "updated_at": now,
+        "created_at": created_at,
+        "updated_at": created_at,
         "expires_at": expires_at,
     }
 
@@ -210,7 +226,8 @@ async def get_or_create_media_copy(file_id, selected):
         "message_id": int(copied_message.id),
         "secure_hash": secure_hash,
         "file_name": file_name,
-        "file_size": file_size
+        "file_size": file_size,
+        "expires_at": expires_at,
     }
 
 
@@ -251,10 +268,27 @@ async def create_temporary_link(file_id: str, action: str):
             selected
         )
 
-    now = datetime.now(timezone.utc)
+    now = utc_now()
 
-    expires_at = now + timedelta(
+    # A link must never outlive its cached Telegram copy.
+    cache_expiry = normalize_datetime(
+        media.get("expires_at")
+    )
+
+    if not cache_expiry or cache_expiry <= now:
+        raise RuntimeError(
+            "Cached media has expired. Please retry."
+        )
+
+    requested_expiry = now + timedelta(
         seconds=LINK_VALIDITY_SECONDS
+    )
+
+    expires_at = min(requested_expiry, cache_expiry)
+
+    valid_for_seconds = max(
+        1,
+        int((expires_at - now).total_seconds())
     )
 
     delete_at = expires_at + timedelta(
@@ -290,7 +324,7 @@ async def create_temporary_link(file_id: str, action: str):
         "action": action,
         "fileName": media["file_name"],
         "expiresAt": expires_at.isoformat(),
-        "validForSeconds": LINK_VALIDITY_SECONDS,
+        "validForSeconds": valid_for_seconds,
     }
 
 
@@ -300,7 +334,7 @@ async def get_temporary_link(token: str):
     if not token or len(token) > 200:
         return None
 
-    now = datetime.now(timezone.utc)
+    now = utc_now()
 
     return await TEMP_COLLECTION.find_one({
         "token": token,
@@ -311,17 +345,13 @@ async def get_temporary_link(token: str):
 
 
 async def cleanup_expired_temp_links():
-    """
-    Delete expired shared cache copies.
-    Clean old individual copies without deleting
-    messages still used by the shared cache.
-    """
+    """Clean expired cached media and legacy temporary messages."""
 
     while True:
         try:
-            now = datetime.now(timezone.utc)
+            now = utc_now()
 
-            # 1. Clean expired shared media cache.
+            # Clean expired shared media cache.
             cursor = MEDIA_CACHE_COLLECTION.find({
                 "expires_at": {
                     "$lte": now
@@ -334,22 +364,21 @@ async def cleanup_expired_temp_links():
                 message_id = record.get("message_id")
 
                 try:
-                    await delete_telegram_message(
+                    deleted = await delete_telegram_message(
                         chat_id,
                         message_id
                     )
 
-                    await MEDIA_CACHE_COLLECTION.delete_one({
-                        "_id": file_id,
-                        "expires_at": {
-                            "$lte": now
-                        }
-                    })
+                    if deleted:
+                        await MEDIA_CACHE_COLLECTION.delete_one({
+                            "_id": file_id,
+                            "expires_at": record.get("expires_at")
+                        })
 
-                    logger.info(
-                        "Expired cached media cleaned: %s",
-                        message_id
-                    )
+                        logger.info(
+                            "Expired cached media cleaned: %s",
+                            message_id
+                        )
 
                 except Exception:
                     logger.exception(
@@ -357,9 +386,7 @@ async def cleanup_expired_temp_links():
                         message_id
                     )
 
-            # 2. Clean expired temporary-link records.
-            # New cache-managed records must never delete
-            # their shared Telegram message individually.
+            # Clean old temporary records from the previous system.
             old_cursor = TEMP_COLLECTION.find({
                 "expires_at": {
                     "$lte": now
@@ -378,10 +405,6 @@ async def cleanup_expired_temp_links():
                 file_id = record.get("file_id")
 
                 try:
-                    # Some records created by the previous
-                    # cache version may not have the marker.
-                    # Check whether their message is still
-                    # being used by the shared cache.
                     shared_cache = None
 
                     if file_id:
@@ -392,19 +415,20 @@ async def cleanup_expired_temp_links():
                         })
 
                     if not shared_cache:
-                        await delete_telegram_message(
+                        deleted = await delete_telegram_message(
                             chat_id,
                             message_id
                         )
+
+                        if not deleted:
+                            continue
 
                     await TEMP_COLLECTION.update_one(
                         {"_id": record["_id"]},
                         {
                             "$set": {
                                 "cleanup_done": True,
-                                "cleaned_at": datetime.now(
-                                    timezone.utc
-                                )
+                                "cleaned_at": utc_now()
                             }
                         }
                     )
