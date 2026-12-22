@@ -28,7 +28,7 @@ _file_locks = {}
 
 
 async def ensure_temp_link_indexes():
-    """Create indexes for temporary links and media cache."""
+    """Create required MongoDB indexes."""
 
     await TEMP_COLLECTION.create_index(
         "token",
@@ -43,10 +43,7 @@ async def ensure_temp_link_indexes():
     )
 
     await TEMP_COLLECTION.create_index(
-        [
-            ("expires_at", 1),
-            ("cleanup_done", 1)
-        ],
+        [("expires_at", 1), ("cleanup_done", 1)],
         name="chitrobari_temp_cleanup"
     )
 
@@ -57,7 +54,7 @@ async def ensure_temp_link_indexes():
 
 
 def get_file_lock(file_id):
-    """Return a lock so simultaneous requests do not create duplicate copies."""
+    """Prevent duplicate copies for simultaneous requests."""
 
     if file_id not in _file_locks:
         _file_locks[file_id] = asyncio.Lock()
@@ -65,70 +62,85 @@ def get_file_lock(file_id):
     return _file_locks[file_id]
 
 
+async def delete_telegram_message(chat_id, message_id):
+    """Delete a Telegram message safely."""
+
+    if not chat_id or not message_id:
+        return
+
+    try:
+        await dreamxbotz.delete_messages(
+            int(chat_id),
+            int(message_id)
+        )
+    except Exception as error:
+        # Telegram may report that an already-deleted message
+        # cannot be found. Log it and let cleanup continue.
+        logger.warning(
+            "Telegram message deletion issue (%s): %s",
+            message_id,
+            error
+        )
+
+
 async def get_or_create_media_copy(file_id, selected):
     """
-    Reuse an existing LOG_CHANNEL copy.
-    Create a new copy only when no valid cached copy exists.
+    Reuse the existing LOG_CHANNEL copy for five hours.
+    Create a new copy only if the previous cache has expired
+    or its Telegram message is no longer available.
     """
 
     now = datetime.now(timezone.utc)
 
     cached = await MEDIA_CACHE_COLLECTION.find_one({
-        "_id": file_id,
-        "expires_at": {"$gt": now}
+        "_id": file_id
     })
 
     if cached:
-        try:
-            message = await dreamxbotz.get_messages(
-                chat_id=LOG_CHANNEL,
-                message_ids=int(cached["message_id"])
-            )
+        cache_expiry = cached.get("expires_at")
 
-            if message and not getattr(message, "empty", False):
-                new_expiry = now + timedelta(
-                    seconds=CACHE_VALIDITY_SECONDS
+        if cache_expiry and cache_expiry > now:
+            try:
+                message = await dreamxbotz.get_messages(
+                    chat_id=LOG_CHANNEL,
+                    message_ids=int(cached["message_id"])
                 )
 
-                await MEDIA_CACHE_COLLECTION.update_one(
-                    {"_id": file_id},
-                    {
-                        "$set": {
-                            "expires_at": new_expiry,
-                            "updated_at": now
-                        }
+                if message and not getattr(message, "empty", False):
+                    return {
+                        "chat_id": int(LOG_CHANNEL),
+                        "message_id": int(message.id),
+                        "secure_hash": cached["secure_hash"],
+                        "file_name": (
+                            cached.get("file_name")
+                            or get_name(message)
+                            or getattr(selected, "file_name", None)
+                            or "ChitroBari Media"
+                        ),
+                        "file_size": int(
+                            cached.get("file_size")
+                            or get_media_file_size(message)
+                            or 0
+                        )
                     }
+
+            except Exception as error:
+                logger.exception(
+                    "Could not verify cached Telegram media."
                 )
 
-                return {
-                    "chat_id": int(LOG_CHANNEL),
-                    "message_id": int(message.id),
-                    "secure_hash": cached["secure_hash"],
-                    "file_name": (
-                        cached.get("file_name")
-                        or get_name(message)
-                        or getattr(selected, "file_name", None)
-                        or "ChitroBari Media"
-                    ),
-                    "file_size": int(
-                        cached.get("file_size")
-                        or get_media_file_size(message)
-                        or 0
-                    )
-                }
+                raise RuntimeError(
+                    "Could not verify cached Telegram media. "
+                    "Please retry."
+                ) from error
 
-        except Exception:
-            logger.exception(
-                "Cached Telegram message could not be verified."
-            )
+        # The cache expired or its Telegram message disappeared.
+        # Remove the old copy before creating another one.
+        await delete_telegram_message(
+            cached.get("chat_id"),
+            cached.get("message_id")
+        )
 
-            # Do not create another copy if Telegram verification
-            # failed due to a temporary network/API error.
-            raise RuntimeError(
-                "Could not verify cached Telegram media. Please retry."
-            )
-
-        # The cached message was deleted or is unavailable.
         await MEDIA_CACHE_COLLECTION.delete_one({
             "_id": file_id
         })
@@ -151,15 +163,10 @@ async def get_or_create_media_copy(file_id, selected):
     secure_hash = get_hash(copied_message)
 
     if not secure_hash:
-        try:
-            await dreamxbotz.delete_messages(
-                LOG_CHANNEL,
-                copied_message.id
-            )
-        except Exception:
-            logger.exception(
-                "Failed to delete copy after hash error."
-            )
+        await delete_telegram_message(
+            LOG_CHANNEL,
+            copied_message.id
+        )
 
         raise RuntimeError(
             "Could not generate media hash."
@@ -175,6 +182,7 @@ async def get_or_create_media_copy(file_id, selected):
         get_media_file_size(copied_message) or 0
     )
 
+    # Fixed expiry: five hours from the first copy creation.
     expires_at = now + timedelta(
         seconds=CACHE_VALIDITY_SECONDS
     )
@@ -207,10 +215,7 @@ async def get_or_create_media_copy(file_id, selected):
 
 
 async def create_temporary_link(file_id: str, action: str):
-    """
-    Generate a temporary Stream/Download link.
-    Reuse one Telegram copy for the same indexed file.
-    """
+    """Generate a temporary Stream or Download link."""
 
     if not isinstance(file_id, str):
         raise ValueError("Invalid file ID.")
@@ -271,6 +276,7 @@ async def create_temporary_link(file_id: str, action: str):
         "expires_at": expires_at,
         "delete_at": delete_at,
         "cleanup_done": False,
+        "cache_managed": True,
     }
 
     await TEMP_COLLECTION.insert_one(document)
@@ -306,16 +312,16 @@ async def get_temporary_link(token: str):
 
 async def cleanup_expired_temp_links():
     """
-    Delete expired cached media copies.
-    Also clean up old temporary-link records created by
-    the previous version of this system.
+    Delete expired shared cache copies.
+    Clean old individual copies without deleting
+    messages still used by the shared cache.
     """
 
     while True:
         try:
             now = datetime.now(timezone.utc)
 
-            # Clean expired media cache copies.
+            # 1. Clean expired shared media cache.
             cursor = MEDIA_CACHE_COLLECTION.find({
                 "expires_at": {
                     "$lte": now
@@ -328,18 +334,20 @@ async def cleanup_expired_temp_links():
                 message_id = record.get("message_id")
 
                 try:
-                    if chat_id and message_id:
-                        await dreamxbotz.delete_messages(
-                            int(chat_id),
-                            int(message_id)
-                        )
+                    await delete_telegram_message(
+                        chat_id,
+                        message_id
+                    )
 
                     await MEDIA_CACHE_COLLECTION.delete_one({
-                        "_id": file_id
+                        "_id": file_id,
+                        "expires_at": {
+                            "$lte": now
+                        }
                     })
 
                     logger.info(
-                        "Expired cached media deleted: %s",
+                        "Expired cached media cleaned: %s",
                         message_id
                     )
 
@@ -349,8 +357,9 @@ async def cleanup_expired_temp_links():
                         message_id
                     )
 
-            # Clean old records from the previous implementation.
-            # New records are cleaned through MEDIA_CACHE_COLLECTION.
+            # 2. Clean expired temporary-link records.
+            # New cache-managed records must never delete
+            # their shared Telegram message individually.
             old_cursor = TEMP_COLLECTION.find({
                 "expires_at": {
                     "$lte": now
@@ -358,20 +367,34 @@ async def cleanup_expired_temp_links():
                 "cleanup_done": {
                     "$ne": True
                 },
-                "file_id": {
-                    "$exists": False
+                "cache_managed": {
+                    "$ne": True
                 }
             }).limit(100)
 
             async for record in old_cursor:
                 chat_id = record.get("chat_id")
                 message_id = record.get("message_id")
+                file_id = record.get("file_id")
 
                 try:
-                    if chat_id and message_id:
-                        await dreamxbotz.delete_messages(
-                            int(chat_id),
-                            int(message_id)
+                    # Some records created by the previous
+                    # cache version may not have the marker.
+                    # Check whether their message is still
+                    # being used by the shared cache.
+                    shared_cache = None
+
+                    if file_id:
+                        shared_cache = await MEDIA_CACHE_COLLECTION.find_one({
+                            "_id": file_id,
+                            "chat_id": chat_id,
+                            "message_id": message_id
+                        })
+
+                    if not shared_cache:
+                        await delete_telegram_message(
+                            chat_id,
+                            message_id
                         )
 
                     await TEMP_COLLECTION.update_one(
